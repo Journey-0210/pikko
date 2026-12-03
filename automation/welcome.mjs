@@ -20,7 +20,7 @@ export async function startAgent(root){
  }
  console.log('\n正在启动Codex继续配置；这会使用你自己的AI账号。登录和权限提示请按界面处理。');
  return await new Promise((resolve,reject)=>{
-  const child=windows?spawn('cmd.exe',['/d','/s','/c','codex --cd "%PIKKO_WELCOME_ROOT%" "%PIKKO_WELCOME_PROMPT%"'],{cwd:root,env:{...process.env,PIKKO_WELCOME_ROOT:root,PIKKO_WELCOME_PROMPT:PROMPT},stdio:'inherit',windowsHide:false,windowsVerbatimArguments:true}):spawn('codex',['--cd',root,PROMPT],{cwd:root,stdio:'inherit'});
+  const child=windows?spawn('cmd.exe',['/d','/s','/c','codex -m gpt-6-luna --cd "%PIKKO_WELCOME_ROOT%" "%PIKKO_WELCOME_PROMPT%"'],{cwd:root,env:{...process.env,PIKKO_WELCOME_ROOT:root,PIKKO_WELCOME_PROMPT:PROMPT},stdio:'inherit',windowsHide:false,windowsVerbatimArguments:true}):spawn('codex',['-m','gpt-6-luna','--cd',root,PROMPT],{cwd:root,stdio:'inherit'});
   child.on('error',reject);child.on('exit',code=>resolve(code??1));
  });
 }

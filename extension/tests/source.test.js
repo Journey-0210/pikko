@@ -30,6 +30,9 @@ test('source sidecar follows actual filename, tracks completion independently, r
   assert.equal(requests.length,1);assert.equal(requests[0].filename,'AdVault/nested/QA (1).jpg.source.txt');
   assert(decodeURIComponent(requests[0].url).includes('?id=123'));assert.equal(vault.assets[0].status,'downloaded');assert.equal(vault.assets[0].sourceNote.status,'pending');
   assert((await msg({type:'asset.source-note',id:'a'})).error);
+  const outline={type:'asset.append-outline',id:'a',expectedNotes:'',note:'中文大意：邀请下载。\n广告纲要：展示功能，下载应用。'};
+  assert.equal((await msg(outline)).ok,true);assert.equal((await msg(outline)).ok,false);
+  assert.equal(vault.assets[0].notes,outline.note);
   let suggestion;handlers.filename({id:700,byExtensionId:'qa-source',url:requests[0].url,mime:'text/plain'},v=>suggestion=v);await tick();assert.equal(suggestion.filename,requests[0].filename);
   items[700].state='interrupted';handlers.changed({id:700,state:{current:'interrupted'}});await tick();assert.equal(vault.assets[0].sourceNote.status,'failed');assert.equal(vault.assets[0].status,'downloaded');
   assert((await msg({type:'asset.source-note',id:'a'})).ok);await tick();items[701].state='complete';

@@ -34,7 +34,52 @@ export function listingReady(){
  if(globalThis.__pikkoStable?.key!==key){globalThis.__pikkoStable={key,since:Date.now()};return false;}
  return Date.now()-globalThis.__pikkoStable.since>1000;
 }
+export async function openFirstDetail(page){
+ await page.evaluate(()=>{
+  const article=document.querySelector('article');
+  const button=[...article.querySelectorAll('button[aria-label="Creative Details"]')].find(x=>!x.disabled);
+  if(!button)throw Error('No enabled creative details control');
+  for(let p=button;p&&p!==article.parentElement;p=p.parentElement)if(p.getAttribute('aria-disabled')==='true'||getComputedStyle(p).pointerEvents==='none')throw Error('Creative details access unavailable');
+  button.click();
+ });
+}
+export async function nextResultPage(page){
+ const previous=await page.evaluate(()=>{
+  const next=document.querySelector('.ant-pagination-next');
+  return next&&!next.classList.contains('ant-pagination-disabled')&&next.getAttribute('aria-disabled')!=='true'&&!next.querySelector('button')?.disabled?Number(document.querySelector('.ant-pagination-item-active')?.title):null;
+ });
+ if(!Number.isInteger(previous)||previous<1)return false;
+ await page.keyboard.press('Escape');
+ await page.waitForFunction(()=>![...document.querySelectorAll('[role="dialog"]')].some(d=>d.getClientRects().length),undefined,{timeout:10000});
+ await page.evaluate(previous=>{
+  const next=document.querySelector('.ant-pagination-next');
+  if(Number(document.querySelector('.ant-pagination-item-active')?.title)!==previous||!next||next.classList.contains('ant-pagination-disabled')||next.getAttribute('aria-disabled')==='true'||next.querySelector('button')?.disabled)throw Error('Result pagination changed');
+  next.querySelector('button').click();
+ },previous);
+ await page.waitForFunction(previous=>Number(document.querySelector('.ant-pagination-item-active')?.title)===previous+1&&!!document.querySelector('article'),previous,{timeout:30000});
+ await page.waitForFunction(listingReady,undefined,{timeout:30000});
+ await openFirstDetail(page);
+ return true;
+}
 export const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+export async function selectCaptureFolder(page,folderId,label){
+ // Folder state arrives asynchronously after the capture dialog and search input appear.
+ await page.waitForSelector(`loc=role:button[name=${JSON.stringify(label)}]`,{timeout:10000});
+ // The picker uses a closed shadow root. Native activation avoids scrolling the source page underneath it.
+ const {root}=await page.cdp('DOM.getDocument',{depth:-1,pierce:true});
+ const matches=[];
+ function visit(node){
+  const attrs=new Map();for(let i=0;i<(node.attributes||[]).length;i+=2)attrs.set(node.attributes[i],node.attributes[i+1]);
+  if(node.nodeName==='BUTTON'&&attrs.get('data-folder-id')===folderId&&attrs.get('aria-label')===label)matches.push(node);
+  for(const child of [...node.children||[],...node.shadowRoots||[]])visit(child);
+ }
+ visit(root);assert.equal(matches.length,1,'Exact capture-folder button unavailable or ambiguous');
+ const {object}=await page.cdp('DOM.resolveNode',{nodeId:matches[0].nodeId});
+ try{
+  const result=await page.cdp('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:'function(id,label){if(this.tagName!=="BUTTON"||this.dataset.folderId!==id||this.getAttribute("aria-label")!==label||this.disabled||this.getAttribute("aria-disabled")==="true")throw Error("Capture folder changed or is disabled");const root=this.getRootNode();this.click();return [...root.querySelectorAll("button[data-folder-id]")].some(b=>b.dataset.folderId===id&&b.getAttribute("aria-label")===label&&b.getAttribute("aria-pressed")==="true");}',arguments:[{value:folderId},{value:label}],returnByValue:true});
+  assert(!result.exceptionDetails,'Capture-folder activation failed');assert.equal(result.result?.value,true,'Capture folder was not selected');
+ }finally{await page.cdp('Runtime.releaseObject',{objectId:object.objectId});}
+}
 export const state = library => library.evaluate(async()=>await chrome.runtime.sendMessage({type:'state'}));
 export async function message(library, data) {
   const result = await library.evaluate(async data=>await chrome.runtime.sendMessage(data), data);
@@ -176,7 +221,7 @@ export async function saveCreative(page,library,detail,folderId,folderSearch,rat
   await page.fill('loc=role:textbox[name="搜索文件夹"]',folderSearch);
   const chain=[];let current=before.folders.find(f=>f.id===folderId);
   while(current){chain.unshift(current.name);current=before.folders.find(f=>f.id===current.parentId);}
-  await page.click(`loc=role:button[name="选择文件夹 ${chain.join(' / ')}"]`,{timeout:10000});
+  await selectCaptureFolder(page,folderId,`选择文件夹 ${chain.join(' / ')}`);
   await page.click('loc=role:button[name="保存"]',{timeout:10000});
   }
   await library.waitForFunction(async({folderId,adId,beforeIds})=>{

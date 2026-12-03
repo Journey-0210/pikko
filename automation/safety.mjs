@@ -21,12 +21,13 @@ export async function recoverUI(operation,{pending,diagnose,refresh,retries=1}){
     await refresh();
   }
 }
-export const normalized=x=>String(x||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+export const normalized=x=>String(x||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu,'');
 export function rankingDays(value,previous=Infinity){if(!Number.isInteger(value)||value>previous)throw coded('RANKING_CHANGED','Eligible source running-days order changed');return value;}
 export function finishJob(job){job.status=job.saved.length===job.target?(job.limitation?'complete_with_omissions':'complete'):'partial';if(job.status==='partial'&&!job.stopReason)job.stopReason='candidate limit';return job;}
 export function selectionReason({r,brand,platform,mode,range,country='Malaysia',keys=[],familyIds=[],families,selectedTop,current,knownIds,knownMedia,downloadAllowed=true,downloadReason=''}){
- if(!brand.match.some(name=>normalized(r.advertiser).includes(normalized(name))||normalized(r.adAccount).includes(normalized(name))))return 'advertiser mismatch';
- if(r.adAccount&&!(brand.reviewedAds||[]).includes(r.adId)&&![...brand.match,...brand.accountMatch||[]].some(name=>normalized(r.adAccount).includes(normalized(name))))return 'ad account needs brand review';
+ const matches=(value,names)=>names.map(normalized).some(name=>name&&normalized(value).includes(name));
+ if(!matches(r.advertiser,brand.match)&&!matches(r.adAccount,brand.match))return 'advertiser mismatch';
+ if(r.adAccount&&!(brand.reviewedAds||[]).includes(r.adId)&&!matches(r.adAccount,[...brand.match,...brand.accountMatch||[]]))return 'ad account needs brand review';
  if(normalized(r.network)!==normalized(platform.name))return 'platform mismatch';
  if(!r.region?.includes(country))return 'country mismatch';
  if(!r.firstSeen||!r.lastSeen||r.firstSeen>range.end||r.lastSeen<range.start)return 'outside observed date window';

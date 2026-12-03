@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {ROOT} from '../automation/runtime.mjs';
-const buildId='pikko-team-'+new Date().toISOString().replace(/[:.]/g,'-');
+const buildId='pikko-local-'+new Date().toISOString().replace(/[:.]/g,'-');
 const target=`${ROOT}/dist/${buildId}/pikko-team`;await fs.mkdir(target,{recursive:true});
 const entries=[];
 async function copy(file,to=file){const data=await fs.readFile(ROOT+'/'+file);await fs.mkdir(path.dirname(target+'/'+to),{recursive:true});await fs.writeFile(target+'/'+to,data);entries.push({path:to,bytes:data.length,sha256:crypto.createHash('sha256').update(data).digest('hex')});}
@@ -14,7 +14,7 @@ await copy('docs/EXTENSION_README.md','extension/README.md');
 for(const file of (await fs.readdir(ROOT+'/extension')).filter(f=>/\.(js|css|html)$/.test(f)||['manifest.json','package.json'].includes(f)))await copy('extension/'+file);
 async function tree(dir){for(const entry of await fs.readdir(ROOT+'/'+dir,{withFileTypes:true})){if(entry.isSymbolicLink())throw Error('Symlinks are not allowed in release: '+entry.name);const file=dir+'/'+entry.name;if(entry.isDirectory())await tree(file);else await copy(file);}}
 await tree('extension/assets');await tree('extension/tests');await tree('automation/tests');
-for(const file of ['browser.mjs','runtime.mjs','run.mjs','safety.mjs','families.mjs','fingerprints.mjs','preview.mjs','verify.mjs','setup.mjs','doctor.mjs','launch.mjs','welcome.mjs','Start-BigSpy.cmd','Stop-BigSpy.cmd','config.example.json'])await copy('automation/'+file);
+for(const file of ['browser.mjs','runtime.mjs','outlines.mjs','run.mjs','safety.mjs','families.mjs','fingerprints.mjs','preview.mjs','verify.mjs','setup.mjs','doctor.mjs','launch.mjs','welcome.mjs','Start-BigSpy.cmd','Stop-BigSpy.cmd','config.example.json'])await copy('automation/'+file);
 await copy('release/build.mjs');
 // Installation starts with no competitors or machine ID. Personal files are never copied.
 await copy('automation/config.example.json','automation/config.json');

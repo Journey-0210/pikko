@@ -64,6 +64,13 @@ return {ok:true,id,folder:s.folders.find(f=>f.id===id),localPath:file.filename,l
 if(m.type==='folder.rename'){const f=s.folders.find(f=>f.id===m.id);if(!f)throw Error('文件夹不存在');const name=folderName(m.name);if(s.folders.some(x=>x.id!==f.id&&x.parentId===f.parentId&&x.name===name))throw Error('同级文件夹已存在');f.name=name;await save(s);return {ok:true};}
 if(m.type==='folder.delete'){s.folders=deleteFolder(s.folders,s.assets,m.id);await save(s);return {ok:true};}
 if(m.type==='asset.update'){const a=findAsset(s,m.id),p=m.patch||{};if(p.folderId!==undefined){folderChain(s.folders,p.folderId);if(!p.folderId)throw Error('请选择文件夹');a.folderId=p.folderId;}if('sourcePage' in p){const source=safePage(p.sourcePage);if(!source)throw Error('来源链接无效');a.sourcePage=source;a.sourceLinkVersion=1;}const clean=metadata({...a,...p});for(const key of ['title','notes','tags','rating','platform'])if(key in p)a[key]=clean[key];a.updatedAt=new Date().toISOString();await save(s);return {ok:true};}
+if(m.type==='asset.append-outline'){
+  const a=findAsset(s,m.id),old=a.notes||'';
+  if(a.status!=='downloaded'||old!==m.expectedNotes||typeof m.note!=='string'||!m.note.startsWith('中文大意：'))return {ok:false};
+  const notes=old?old+'\n\n'+m.note:m.note;
+  if(notes.length>4000)return {ok:false};
+  a.notes=notes;a.updatedAt=new Date().toISOString();await save(s);return {ok:true};
+}
 if(m.type==='asset.delete'){const a=findAsset(s,m.id);if(a.status==='pending')throw Error('请等待下载完成或取消接收后再移除');s.assets=s.assets.filter(x=>x.id!==m.id);await save(s);return {ok:true};}
 if(m.type==='library.clear'){if(s.assets.some(a=>a.status==='pending'))throw Error('请先取消接收并等待正在下载的项目结束');s.assets=[];await save(s);return {ok:true};}
 if(m.type==='asset.import'){

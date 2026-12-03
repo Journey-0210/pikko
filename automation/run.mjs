@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
-import {ROOT,EXTENSION,SEARCH,ensureFolder,bindTab,readDetail,saveCreative,state,digest,message,listingReady,loadListing,detailReady} from './browser.mjs';
+import {ROOT,EXTENSION,SEARCH,ensureFolder,bindTab,readDetail,saveCreative,state,digest,message,listingReady,loadListing,detailReady,openFirstDetail,nextResultPage} from './browser.mjs';
 import {mergeFamily} from './families.mjs';
+import {annotateRun} from './outlines.mjs';
 import {acquireLock,progressGuard,recoverUI,selectionReason,checkpointMatches,normalized,rankingDays,finishJob} from './safety.mjs';
 import {CONFIG_PATH,FFMPEG,validateConfig} from './runtime.mjs';
 import {execFile} from 'node:child_process';
@@ -51,7 +52,7 @@ await library.waitForFunction(()=>typeof chrome?.runtime?.sendMessage==='functio
 const baseline=await state(library);
 await fs.writeFile(`${out}/before.json`,JSON.stringify(baseline,null,2));
 const report={runId,startedAt,spaceId:task.spaceId,rootFolder:config.rootFolder,modelCalls:0,jobs:[],ratingUpdates:[],status:'running'};
-report.tokenAccounting={scriptModelTokens:0,basis:'This program calls browser controls and local file tools only; it has no model API client. This is not a measurement of the surrounding Codex chat.',chatDevelopmentTokens:null};
+report.tokenAccounting={collectionModelTokens:0,scriptModelTokens:0,basis:'Fixed browser collection uses no model. Outline and final sample review usage comes from Codex CLI turn.completed events.'};
 let traceSequence=0;
 const writeReport=async()=>{
   const events=(await message(library,{type:'capture.trace'})).events.filter(e=>e.sequence>traceSequence&&e.at>=startedAt);
@@ -68,6 +69,8 @@ const writeReport=async()=>{
     for(const skip of job.skipped.filter(x=>x.source))lines.push(`未收集：${skip.id}\n${skip.source}\n${skip.reason}`);
   }
   if(report.error)lines.push('',`错误：${report.error.split('\n')[0]}`);
+  if(report.outlines)lines.push('',`中文解读：${report.outlines.status}；新增解读 ${report.outlines.written??0}，复用 ${report.outlines.reused??0}，待处理 ${report.outlines.pending?.length??0}，备注写入失败 ${report.outlines.noteFailures?.length??0}；最终抽查：${report.outlines.review?.status||'未执行'}`);
+  if(report.outlines?.cacheError)lines.push('本轮缓存保存失败：'+report.outlines.cacheError);
   await fs.writeFile(`${ROOT}/automation/last-result.txt`,lines.join('\r\n'));
 };
 await writeReport();
@@ -203,11 +206,18 @@ async function waitDetail(previousId=null) {
     await page.evaluate(()=>{const d=document.querySelector('[role="dialog"]');for(const x of d.querySelectorAll('div'))if(/(auto|scroll)/.test(getComputedStyle(x).overflowY)&&x.innerText.startsWith('Creative\n'))x.scrollTop=0;});
   }
 }
+let detailPosition=0;
 async function nextDetail(id) {
+  const count=await page.evaluate(()=>document.querySelectorAll('article').length);
+  if(detailPosition+1>=count){
+    if(!await nextResultPage(page))return false;
+    detailPosition=0;await waitDetail(id);return true;
+  }
   const enabled=await page.evaluate(()=>{const d=document.querySelector('[role="dialog"]');const b=[...d?.querySelectorAll('button')||[]].find(x=>x.innerText.trim()==='Next');return b&&!b.disabled;});
   if(!enabled)return false;
   await page.click('loc=role:button[name="Next"]',{timeout:10000});
   await waitDetail(id);
+  detailPosition++;
   return true;
 }
 let awaitedEnd;
@@ -237,13 +247,8 @@ try {
     const month=job.filters.end.slice(0,7);
     job.folderId=await ensureFolder(library,[config.rootFolder,brand.folder,month,platform.folder]);
     if(!job.filters.count){job.status='empty';await writeReport();return;}
-    await page.evaluate(()=>{
-      const article=document.querySelector('article');
-      const buttons=[...article.querySelectorAll('button[aria-label="Creative Details"]')];
-      const button=buttons.find(x=>!x.disabled);if(!button)throw Error('No enabled creative details control');
-      for(let p=button;p&&p!==article.parentElement;p=p.parentElement)if(p.getAttribute('aria-disabled')==='true'||getComputedStyle(p).pointerEvents==='none')throw Error('Creative details access unavailable');
-      button.click();
-    });
+    detailPosition=0;
+    await openFirstDetail(page);
     await waitDetail();
     const visited=new Set(),families=new Set(),selectedTop=new Set(report.jobs.filter(j=>j.brand===brand.folder&&j.platform===platform.name&&j.mode==='top').flatMap(j=>j.saved.map(x=>x.adId)));
     let previousDays=Infinity;
@@ -314,6 +319,33 @@ try {
     },{pending:async()=> (await state(library)).assets.some(a=>a.status==='pending'),diagnose:async(error,attempt)=>{job.attempts||=[];job.attempts.push({attempt,error:error.message,at:new Date().toISOString(),lastCandidate:job.candidates.at(-1)?.id,saved:[...job.saved]});await writeReport();},refresh:async()=>{await checkStop();await loadListing(page,{reload:true});guard.progress();job.refreshes=(job.refreshes||0)+1;}});
   }
   await library.waitForFunction(async ids=>{const s=await chrome.runtime.sendMessage({type:'state'});return ids.every(id=>s.assets.find(a=>a.id===id)?.sourceNote?.status==='downloaded');},report.jobs.flatMap(j=>j.saved.map(a=>a.assetId)),{timeout:15000});
+  const collected=await state(library);
+  if(config.chineseOutlines===false)report.outlines={status:'已关闭'};
+  else{
+    const baselineIds=new Set(baseline.assets.map(a=>a.id));
+    // Count usage as unknown until the enrichment stage supplies its receipts.
+    report.tokenAccounting.scriptModelTokens=null;
+    report.modelCalls=null;
+    report.outlines={status:'正在生成中文解读'};
+    await writeReport();
+    try{
+      report.outlines=await annotateRun({assets:collected.assets,baseline:baselineIds,jobs:report.jobs,check:checkStop,progress:guard.progress,review:config.finalOutlineReview!==false,
+        writeNote:async(asset,note)=>{
+          const result=await message(library,{type:'asset.append-outline',id:asset.id,expectedNotes:asset.notes||'',note});
+          return result?.ok===true;
+        }});
+      report.outlines.status=report.outlines.pending.length||report.outlines.noteFailures.length||report.outlines.review.status==='抽查未完成'||report.outlines.cacheError?'部分完成':'完成';
+      report.modelCalls=report.outlines.calls.length;
+      const usage=report.outlines.calls.map(c=>c.usage);
+      if(usage.every(u=>Number.isFinite(u?.input_tokens)&&Number.isFinite(u?.output_tokens)))
+        report.tokenAccounting.scriptModelTokens=usage.reduce((sum,u)=>sum+u.input_tokens+u.output_tokens,0);
+    }catch(error){report.outlines={status:'中文解读未完成：'+error.message};}
+    if(report.outlines.interruption){
+      const {code,message}=report.outlines.interruption;
+      throw Object.assign(Error(message),{code});
+    }
+    await checkStop();
+  }
   const after=await state(library);
   for(const original of baseline.assets)assert.deepEqual(after.assets.find(x=>x.id===original.id),report.ratingUpdates.find(u=>u.id===original.id)?.after||original,'Existing asset changed unexpectedly');
   for(const original of baseline.folders)assert.deepEqual(after.folders.find(x=>x.id===original.id),original,'Existing folder changed');

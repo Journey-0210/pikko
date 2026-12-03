@@ -8,7 +8,7 @@
     "48": "assets/icon-48.png",
     "128": "assets/icon-128.png"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
   "minimum_chrome_version": "102",
   "description": "本地广告素材采集与管理。",
   "permissions": [

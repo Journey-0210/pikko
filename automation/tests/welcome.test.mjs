@@ -18,7 +18,7 @@ test('Windows welcome and Codex handoff preserve special paths, fixed prompt and
  const request=requestFor('Example','Malaysia','');await fs.writeFile(root+'/automation/onboarding-request.json',JSON.stringify(request));
  await fs.writeFile(root+'/codex.cmd','@echo off\r\n"'+process.execPath+'" "%~dp0capture.mjs" %*\r\n');await fs.writeFile(root+'/capture.mjs',"import fs from 'node:fs';fs.writeFileSync(process.env.PIKKO_TEST_CAPTURE,JSON.stringify(process.argv.slice(2)));process.exit(7);");
  const output=dir+'/args.json',result=await run('cmd.exe',['/d','/c','开始使用.cmd'],{cwd:root,env:{...process.env,PATH:root+';'+process.env.PATH,PIKKO_TEST_CAPTURE:output}});
- assert.equal(result.code,7,result.stdout+result.stderr);assert.deepEqual(JSON.parse(await fs.readFile(output,'utf8')),['--cd',root.replaceAll('\\','/'),PROMPT]);assert.equal(await fs.readFile(root+'/automation/onboarding-request.json','utf8'),JSON.stringify(request));
+ assert.equal(result.code,7,result.stdout+result.stderr);assert.deepEqual(JSON.parse(await fs.readFile(output,'utf8')),['-m','gpt-6-luna','--cd',root.replaceAll('\\','/'),PROMPT]);assert.equal(await fs.readFile(root+'/automation/onboarding-request.json','utf8'),JSON.stringify(request));
  assert.equal(await fs.readFile(ROOT+'/Start-Here.cmd','utf8'),await fs.readFile(ROOT+'/开始使用.cmd','utf8'));
  const fallback=await run(process.execPath,[root+'/automation/welcome.mjs'],{cwd:dir,env:{...process.env,PATH:process.env.SystemRoot+'/System32'}});assert.equal(fallback.code,0,fallback.stderr);assert.match(fallback.stdout,/没有自动启动AI/);
 });

@@ -1,26 +1,32 @@
-# pikko. 团队交付包
+# pikko 本地广告采集与中文解读
 
-把竞品广告的真实图片、视频和来源资料保存在本地，并用脚本重复执行 BigSpy 竞品采集。
+**[下载本地版 ZIP](https://github.com/Journey-0210/pikko/archive/refs/heads/main.zip)**
 
-包内两部分可以分开使用：`extension/` 是 pikko 浏览器插件；`automation/` 是使用该插件的 BigSpy 采集脚本。插件无需构建。脚本需要 Node.js、ego-browser、FFmpeg，以及当前浏览器内已登录的 BigSpy。
+Windows 电脑即可使用。素材、来源、分类和解读缓存保存在各自电脑上。手动收藏只需安装浏览器插件，自动采集使用 BigSpy 脚本。
 
-**公司同事下载：** 无需登录或申请权限，进入 [最新内部试用版](https://github.com/Journey-0210/pikko/releases/latest)，下载其中的 `pikko-team` ZIP 并完整解压；也可从仓库首页 Code → Download ZIP 下载源码。仓库现已公开，可直接下载。
+## 已经在用 pikko
 
-**同事第一次用：** 完整解压到固定目录，双击 **开始使用.cmd**（或Start-Here.cmd），回答竞品、国家和官网/App链接。装有Codex命令行时，向导会自动启动AI继续配置；没有时，在自己的AI agent中打开这个目录，只说“开始”即可，无需复制说明文件。Agent会主动引导安装、登录和小批次；Node.js未安装时入口会显示安装地址，安装后重新双击。
+把 ZIP 解压到临时目录。在原来的工作目录打开本机 AI，把新解压目录的位置告诉它，再发这句话。
 
-**已经配置好：** Windows 双击 `automation/Start-BigSpy.cmd`；停止用 `Stop-BigSpy.cmd`。结果摘要在 `automation/last-result.txt`，完整证据由 `last-run.json` 指向。其他系统的命令入口为 `node automation/launch.mjs`，但目前实机验证范围是 Windows，其他系统需另做首次试跑。
+> 帮我更新本地版，保留原来的竞品、资料库和安装位置。先备份再更新，检查后告诉我怎样重新加载插件。
 
-| 你要做什么 | 看这里 |
-|---|---|
-| 安装、首次配置、看结果、换电脑 | [团队使用指南](docs/TEAM_GUIDE.md) |
-| 直接复制给 agent 的首次配置、日常执行、换竞品、故障提示词 | [Agent 提示词](docs/AGENT_PROMPTS.md) |
-| Agent 的具体操作顺序、配置字段、验收要求 | [Agent 操作手册](docs/AGENT_PLAYBOOK.md) |
-| 已验证范围与已知限制 | [版本与验收](docs/RELEASE_NOTES.md) |
+更新前先结束正在运行的采集任务。保留原扩展目录和浏览器，更新代码后在浏览器扩展管理页重新加载 pikko。核对扩展 ID 和原资料库，继续使用原来的 `config.json`、`machine.json`、历史去重和缓存。升级本身不会启动采集。
 
-当前固定采集流程支持 BigSpy 的 Facebook 和 AdMob（目录名 FB/GG）。国家和行业可配置，但新增国家、行业、品牌都需要先核对页面再试跑。脚本不会自动判断“最好看”或真实转化率，也不会保证凑满目标数量。
+## 第一次使用
 
-插件、脚本和本地数据分别存放：没有团队云同步；分享这个安装包不会分享某人的素材库、登录状态或历史去重。每个人使用自己的本机配置和数据。
+1. 把 ZIP 完整解压到固定目录，双击 **开始使用.cmd**，填写竞品和市场。
+2. 向导会让本机 AI 检查 Node.js、ego-browser、FFmpeg，协助安装插件。按提示登录自己的 BigSpy、授权本机 AdVault 目录，先做一个品牌的小批次试跑。
+3. 需要中文解读时，在本机登录有相应模型权限的 Codex CLI。没有 CLI 时，在能运行本机命令的 AI 中打开项目文件夹，说“开始”继续安装。
 
-独立运行脚本不调用模型 API；AI agent 的安装、配置、研究和故障诊断仍消耗各自使用的模型额度。
+## 日常使用与 token
 
-本机已完成真实图片/视频保存、解压包运行和新竞品小批次验收；新竞品累计15条真实文件通过验收。当前定位为公司内部试用版：BigSpy偶发504、预览不可用或查询为空时仍可能缺量，每位同事都要先完成自己的环境配置和小批次。详细证据及未测范围见 [交付验证](DELIVERY_VERIFICATION.md)。
+告诉本机 AI **“按当前配置收一轮广告”**。它会运行 `automation/Start-BigSpy.cmd --no-pause`，等待并核验本轮结果。也可以双击该脚本，停止用 `automation/Stop-BigSpy.cmd`。
+
+- 搜索、翻页和下载由固定脚本完成，模型调用为零。
+- GPT-6-Luna 批量写「中文大意」与「广告纲要」。命中缓存直接复用。文案不足时使用缩略图或视频抽帧。
+- GPT-6.2-Astra 每轮最多抽查一次。新素材在插件备注里看解读；复用素材的解读和实际用量在本轮报告里。
+- 解读会把截短的广告文案或画面发到运行者登录的 Codex 服务。首次设置、解读和抽查会使用个人额度。模型不可用时保留广告并记录待处理项。
+
+如需进一步节省，可以让 AI 在备份配置后关闭最终抽查，或关闭中文解读。配置项分别为 `finalOutlineReview` 和 `chineseOutlines`。摘要见 `automation/last-result.txt`，报告位置见 `automation/last-run.json`。
+
+[团队使用指南](docs/TEAM_GUIDE.md) · [Agent 操作手册](docs/AGENT_PLAYBOOK.md) · [版本说明](docs/RELEASE_NOTES.md)
