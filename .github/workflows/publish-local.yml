@@ -2,7 +2,7 @@ name: Publish local Windows package
 on:
   push:
     branches: [main]
-    paths: [extension/manifest.json]
+    paths: [extension/manifest.json, .github/workflows/publish-local.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,8 +12,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
       - name: Test and build the local package

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const source=fs.readFileSync(new URL('../library.js',import.meta.url),'utf8');
+const source=fs.readFileSync(new URL('../library.js',import.meta.url),'utf8').replaceAll('\r\n','\n');
 
 test('refresh restores the pending-organization view as well as named products',()=>{
   for(const [saved,expected] of [['unassigned','unassigned'],['Adapundi','Adapundi'],['invalid','Jomdana']]){
