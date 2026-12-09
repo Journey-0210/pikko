@@ -1,0 +1,40 @@
+name: Publish local Windows package
+on:
+  push:
+    branches: [main]
+    paths: [extension/manifest.json]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test and build the local package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --test --test-concurrency=1 automation/tests/*.test.mjs extension/tests/*.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node release/build.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $build = Get-Content dist/latest.json -Raw | ConvertFrom-Json
+          Copy-Item -LiteralPath $build.zip -Destination pikko-local.zip
+      - name: Publish versioned download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          gh release create "v$version-local" pikko-local.zip --target $env:GITHUB_SHA --latest --title "pikko 本地版 $version" --notes "Windows 本地版。完整解压后使用。已有安装请保留原插件目录、素材和配置。"
+

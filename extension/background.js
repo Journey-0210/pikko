@@ -4,6 +4,7 @@ import {materializeFolder,downloadLocalFile,localWriteSuggestion} from './local-
 import {normalizeResearch,researchText,researchSource} from './research.js';
 import {observeDownloadResponse} from './download-response.js';
 import {eligibilityReason} from './core.js';
+import {restoredVault} from './migration.js';
 async function trace(event,data={}){const {captureEvents=[]}=await chrome.storage.session.get('captureEvents');captureEvents.push({sequence:(captureEvents.at(-1)?.sequence||0)+1,event,at:new Date().toISOString(),...data});await chrome.storage.session.set({captureEvents:captureEvents.slice(-1500)});}
 let queue=Promise.resolve();
 function serial(fn){const result=queue.then(fn);queue=result.catch(console.error);return result;}
@@ -56,6 +57,13 @@ function findAsset(s,id){const asset=s.assets.find(x=>x.id===id);if(!asset)throw
 async function message(m,sender){if(m.type==='capture.trace')return {events:(await chrome.storage.session.get('captureEvents')).captureEvents||[]};if(m.type==='state'){const arm=await currentArm();await expireDirect();return {...await state(),waitingCaptureId:arm?.assetId||null};}
 if(m.type==='research.format'){if(!bigSpy(sender.url||sender.tab?.url))throw Error('请从 BigSpy 广告详情复制数据');const data=normalizeResearch(m.data);if(!data)throw Error('未识别这条广告的数据');return {text:researchText(data,researchSource(data,sender.url||sender.tab.url))};}
 let s=await state();
+if(m.type==='library.restore'){
+if(sender.url!==`chrome-extension://${chrome.runtime.id}/library.html`||sender.tab?.url&&sender.tab.url!==sender.url)throw Error('请从 pikko 素材库恢复索引。');
+const session=await chrome.storage.session.get(['arm','direct']);
+if(session.arm||Object.keys(session.direct||{}).length)throw Error('请等待当前采集结束后再恢复素材库。');
+const restored=restoredVault(s,m.index);
+await chrome.storage.local.set({vaultMigrationBackup:{savedAt:new Date().toISOString(),vault:s},vault:restored});
+return {ok:true,count:restored.assets.length};}
 if(m.type==='folder.create'||m.type==='folder.materialize'){
 const id=m.type==='folder.create'?crypto.randomUUID():m.id;
 const folders=m.type==='folder.create'?createFolder(s.folders,m,id):structuredClone(s.folders);

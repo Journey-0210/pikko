@@ -1,24 +1,49 @@
 import { safePage } from './core.js';
+import { PRODUCTS, buildArchive } from './archive.js';
+import {INDEX_NAME, prepareMigration, readIndexFile, verifyOriginals} from './migration.js';
 import { setupMediaViewer } from './media-viewer.js';
-import { normalizeResearch, researchText, researchCSV } from './research.js';
+import { normalizeResearch, researchMetrics, researchSortValue } from './research.js';
 import { loadDirectoryHandle, saveDirectoryHandle, forgetDirectoryHandle, directoryPermission, requestDirectoryPermission, readAssetOriginal, saveOriginal, rollbackOriginal, validateImportedOriginal } from './vault-db.js';
 
 const $ = id => document.getElementById(id);
 const detailViewer = setupMediaViewer($('detail-media'), $('detail-viewer-toolbar'), $('asset-dialog'));
 const state = { folders: [], assets: [], settings: {} };
-const view = { mode: 'all', folderId: null, search: '', kind: 'all', platform: 'all', rating: 0, descendants: true, sort: 'rating', layout: 'grid', year: 'all', startMonth: 1, endMonth: 12, periodSource: 'folder' };
+const view = { mode: 'all', folderId: null, search: '', kind: 'all', platform: 'all', rating: 0, descendants: true, sort: 'rating', layout: 'grid', size: 50, year: 'all', startMonth: 1, endMonth: 12, periodSource: 'folder' };
+let workspacePreferences = {};
+try { workspacePreferences = JSON.parse(localStorage.getItem('pikko-product-archive-v1') || '{}'); } catch {}
+Object.assign(view, { product: [...PRODUCTS,'unassigned'].includes(workspacePreferences.product) ? workspacePreferences.product : 'Jomdana', competitor: null, month: null });
+let archive = buildArchive([], []);
+let sliderDragging = false;
+function workspaceMatch(asset, ignoreMonth = false) {
+  return archive.matches(asset, { product: view.product, competitor: view.competitor, month: ignoreMonth ? null : view.month });
+}
+function chooseArchive({ product = view.product, competitor = view.competitor, month = view.month, mode } = {}) {
+  mode ??= product===view.product&&competitor===view.competitor ? view.mode : 'all';
+  if(product!==view.product||competitor!==view.competitor||month!==view.month)Object.assign(view,{year:'all',startMonth:1,endMonth:12});
+  Object.assign(view, { product, competitor, month, mode, folderId: null, descendants: true });
+  if(competitor)expandedCompetitors.add(`${product}/${competitor}`);
+  if(competitor&&month)expandedArchiveMonths.add(`${product}/${competitor}/${month}`);
+  if (view.layout === 'overview') { view.layout = view.size === 0 ? 'list' : 'grid'; saveViewPreferences(); }
+  workspacePreferences.product = product;
+  localStorage.setItem('pikko-product-archive-v1', JSON.stringify(workspacePreferences));
+  render();
+}
 try {
   const saved = JSON.parse(localStorage.getItem('pikko-library-ui-v1') || '{}');
-  if (['grid','compact','list','overview'].includes(saved.layout)) view.layout = saved.layout;
-  if (['rating','newest','oldest','title','running'].includes(saved.sort)) view.sort = saved.sort;
+  if (['grid','compact','list','overview'].includes(saved.layout)) view.layout = saved.layout === 'compact' ? 'grid' : saved.layout;
+  view.size = viewSizePreset(Number.isFinite(saved.size) ? saved.size : saved.layout === 'list' ? 0 : saved.layout === 'compact' ? 25 : 50).value;
+  if(view.layout !== 'overview') view.layout = view.size === 0 ? 'list' : 'grid';
+  if (['rating','newest','oldest','title','running','impressions','score','popularity','firstSeen'].includes(saved.sort)) view.sort = saved.sort;
 } catch {}
-function saveViewPreferences() { try { localStorage.setItem('pikko-library-ui-v1', JSON.stringify({layout:view.layout,sort:view.sort})); } catch {} }
+function saveViewPreferences() { try { localStorage.setItem('pikko-library-ui-v1', JSON.stringify({layout:view.layout,size:view.size,sort:view.sort})); } catch {} }
 function animateSurface(node, frames, duration = 180) {
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) node.animate(frames,{duration,easing:'cubic-bezier(.2,.7,.2,1)'});
 }
 let directoryHandle = null;
 let directoryAccess = 'prompt';
 let expandedFolders = new Set();
+let expandedCompetitors = new Set();
+let expandedArchiveMonths = new Set();
 let renderVersion = 0;
 let reloadVersion = 0;
 let previewObserver;
@@ -31,11 +56,15 @@ let detailVersion = 0;
 let detailAssetId = null;
 let detailRating = 0;
 let detailDirty = false;
+let detailInitialNotes = "";
+let detailInitialTitle = '';
+let detailNavigation = [];
 let detailSaving = false;
 let detailObservedStatus = null;
 let folderMode = null;
 let toastTimer;
 let importBusy = false;
+let migrationBusy = false;
 let importFolderId = null;
 let confirmResolver = null;
 let stateSignature = '';
@@ -85,6 +114,7 @@ async function reloadState() {
     state.folders = next.folders;
     state.assets = next.assets;
     state.settings = next.settings || {};
+    archive = buildArchive(state.folders, state.assets, workspacePreferences.rootProducts);
     if (view.folderId && !state.folders.some(folder => folder.id === view.folderId)) { view.folderId = null; view.mode = 'all'; }
     $('load-error').hidden = true;
     if (changed) render();
@@ -140,7 +170,7 @@ function folderPeriod(id) {
   return year && month ? `${year}-${String(month).padStart(2,'0')}` : null;
 }
 function assetPeriod(asset) {
-  if (view.periodSource !== 'collected') return folderPeriod(asset.folderId);
+  if (view.periodSource !== 'collected') return (view.product && archive.entries.get(asset.folderId)?.month) || folderPeriod(asset.folderId);
   const date = new Date(asset.createdAt);
   return Number.isFinite(date.getTime()) ? `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}` : null;
 }
@@ -165,6 +195,9 @@ function folderCount(id) {
   return state.assets.filter(asset => ids.has(asset.folderId)).length;
 }
 function chooseView(mode, folderId = null) {
+  if (!folderId) { chooseArchive({ competitor: null, month: null, mode }); return; }
+  const entry = archive.entries.get(folderId);
+  if (entry) Object.assign(view, { product: entry.product, competitor: entry.competitor, month: entry.month });
   if(view.folderId!==folderId || view.mode!==mode){view.year='all';view.startMonth=1;view.endMonth=12;}
   view.mode = mode; view.folderId = folderId;
   let parent = folderById(folderId); const seen = new Set();
@@ -175,6 +208,42 @@ function chooseView(mode, folderId = null) {
 function renderFolders() {
   const container = $('folder-tree');
   container.replaceChildren();
+  const productSelect = $('product-switch');
+  const options = [...PRODUCTS, ...([...archive.entries.values()].some(e => e.product === 'unassigned') || state.assets.some(a=>!archive.entries.has(a.folderId)) ? ['unassigned'] : [])];
+  productSelect.replaceChildren(...options.map(p => new Option(p === 'unassigned' ? '待整理' : p, p)));
+  productSelect.value = view.product;
+  if (view.product !== 'unassigned') {
+    for (const competitor of archive.competitors(view.product)) {
+      const active = view.competitor === competitor.name;
+      const row = element('div', `folder-row competitor-row${active ? ' active' : ''}`);
+      const key=`${view.product}/${competitor.name}`;
+      const expander=element('button','folder-chevron');expander.type='button';expander.setAttribute('aria-label',`展开或收起 ${competitor.name}`);expander.setAttribute('aria-expanded',String(expandedCompetitors.has(key)));
+      expander.addEventListener('click',()=>{expandedCompetitors.has(key)?expandedCompetitors.delete(key):expandedCompetitors.add(key);renderFolders();});
+      const button = element('button', 'folder-select'); button.type = 'button';
+      button.setAttribute('aria-label', `查看竞品 ${competitor.name}`);
+      if (active) button.setAttribute('aria-current', 'page');
+      button.append(element('span', 'folder-icon'), element('span', '', competitor.name));
+      button.addEventListener('click', () => chooseArchive({ competitor: competitor.name }));
+      row.append(expander,button, element('span', 'folder-count', competitor.count)); container.append(row);
+      if(expandedCompetitors.has(key))for(const month of archive.months(view.product,competitor.name)){
+        const monthKey=`${key}/${month}`,assets=state.assets.filter(a=>archive.matches(a,{product:view.product,competitor:competitor.name,month}));
+        const monthRow=element('div',`folder-row archive-month-row${active&&view.month===month?' active':''}`);
+        const toggle=element('button','folder-chevron');toggle.type='button';toggle.setAttribute('aria-label',`展开或收起 ${competitor.name} ${month}`);toggle.setAttribute('aria-expanded',String(expandedArchiveMonths.has(monthKey)));
+        toggle.addEventListener('click',()=>{expandedArchiveMonths.has(monthKey)?expandedArchiveMonths.delete(monthKey):expandedArchiveMonths.add(monthKey);renderFolders();});
+        const open=element('button','folder-select');open.type='button';open.setAttribute('aria-label',`打开 ${competitor.name} ${month}`);open.append(element('span','folder-icon'),element('span','',month));
+        open.addEventListener('click',()=>selectArchivePlatform(competitor.name,month,'all'));
+        monthRow.append(toggle,open,element('span','folder-count',assets.length));container.append(monthRow);
+        if(expandedArchiveMonths.has(monthKey))for(const [platform,label] of [['Meta','FB'],['Google','GG']]){
+          const platformRow=element('div',`folder-row archive-platform-row${active&&view.month===month&&view.platform===platform?' active':''}`);
+          const open=element('button','folder-select');open.type='button';open.setAttribute('aria-label',`打开 ${competitor.name} ${month} ${label}`);open.append(element('span','folder-icon'),element('span','',label));
+          open.addEventListener('click',()=>selectArchivePlatform(competitor.name,month,platform));
+          platformRow.append(open,element('span','folder-count',assets.filter(a=>a.platform===platform).length));container.append(platformRow);
+        }
+      }
+    }
+    if (!container.children.length) container.append(element('p', 'folder-empty', '点击 ＋ 添加竞品'));
+    return;
+  }
   const seen = new Set();
   function appendFolder(folder, depth) {
     if (seen.has(folder.id)) return;
@@ -197,10 +266,10 @@ function renderFolders() {
     container.append(row);
     if (expandedFolders.has(folder.id)) for (const child of children) appendFolder(child, depth + 1);
   }
-  const roots = orderedFolders(state.folders.filter(folder => !folder.parentId || !folderById(folder.parentId)));
+  const roots = orderedFolders(state.folders.filter(folder => (!folder.parentId || !folderById(folder.parentId)) && archive.entries.get(folder.id)?.product === 'unassigned'));
   for (const folder of roots) appendFolder(folder, 0);
   // Malformed/cyclic legacy folders remain reachable, without recursive loops.
-  if (!roots.length && state.folders.length) appendFolder(state.folders[0], 0);
+  if (!roots.length && state.folders.length) { const fallback=state.folders.find(f=>archive.entries.get(f.id)?.product==='unassigned');if(fallback)appendFolder(fallback,0); }
   if (!state.folders.length) container.append(element('p', 'folder-empty', '暂无文件夹。点击 ＋ 新建。'));
 }
 function filteredAssets(ignorePeriod = false) {
@@ -208,9 +277,10 @@ function filteredAssets(ignorePeriod = false) {
   const needle = view.search.toLocaleLowerCase().trim();
   const recent = Date.now() - 7 * 24 * 3600 * 1000;
   const result = state.assets.filter(asset => {
+    if (view.product && !workspaceMatch(asset, ignorePeriod)) return false;
     if (folderIds && !folderIds.has(asset.folderId)) return false;
     if (!ignorePeriod && !matchesPeriod(asset)) return false;
-    if (view.mode === 'starred' && Number(asset.rating || 0) < 1) return false;
+    if (view.mode === 'starred' && Number(asset.rating || 0) < 5) return false;
     if (view.mode === 'recent' && new Date(asset.createdAt).getTime() < recent) return false;
     if (view.kind !== 'all' && asset.kind !== view.kind) return false;
     if (view.platform !== 'all' && (asset.platform || '其他') !== view.platform) return false;
@@ -219,7 +289,8 @@ function filteredAssets(ignorePeriod = false) {
   });
   result.sort((a, b) => {
     if (view.sort === 'rating') return Number(b.rating || 0) - Number(a.rating || 0) || new Date(b.createdAt) - new Date(a.createdAt);
-    if (view.sort === 'running') return (b.research?.runningDays ?? -1) - (a.research?.runningDays ?? -1) || new Date(b.createdAt) - new Date(a.createdAt);
+    const metricKey={running:'runningDays',impressions:'impressions',score:'score',popularity:'popularity',firstSeen:'firstSeen'}[view.sort];
+    if(metricKey)return researchSortValue(b.research,metricKey)-researchSortValue(a.research,metricKey)||Number(b.rating||0)-Number(a.rating||0)||(new Date(b.createdAt).getTime()||0)-(new Date(a.createdAt).getTime()||0);
     if (view.sort === 'title') return String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN');
     return (new Date(b.createdAt).getTime() || 0) - (new Date(a.createdAt).getTime() || 0);
   });
@@ -333,31 +404,55 @@ function renderCards(assets) {
     if (asset.kind === 'video') { const play = element('div', 'play-indicator'); play.append(element('span', '', '▶')); preview.append(play); }
     preview.addEventListener('click', () => openDetail(asset.id));
     const content = element('div', 'card-content');
-    const title = element('button', 'card-title', asset.title || '未命名素材'); title.type = 'button'; title.title = asset.title || '未命名素材';
+    const title = element('button', 'card-title', titleForEditor(asset) || '未命名素材'); title.type = 'button'; title.title = asset.title || '未命名素材';
     title.addEventListener('click', () => openDetail(asset.id));
-    const folder = element('div', 'card-folder', `▱ ${view.folderId === asset.folderId ? '当前文件夹' : folderPath(asset.folderId)}`); folder.title = folderPath(asset.folderId);
-    const tags = element('div', 'card-tags');
-    for (const tag of (Array.isArray(asset.tags) ? asset.tags : []).slice(0, 3)) {
-      const chip = element('button', 'tag tag-button', tag); chip.type = 'button'; chip.title = `搜索标签：${tag}`;
-      chip.addEventListener('click', () => { view.search = String(tag); $('search').value = view.search; render(); }); tags.append(chip);
+    const context = archive.entries.get(asset.folderId);
+    const folder = element('div', 'card-folder', [view.competitor ? '' : context?.competitor, context?.month !== view.month ? context?.month : ''].filter(Boolean).join(' · ')); folder.title = folderPath(asset.folderId);
+    const metrics = element('div', 'card-metrics');
+    const activeMetric={running:'runningDays',impressions:'impressions',score:'score',popularity:'popularity'}[view.sort];
+    const cardMetrics=researchMetrics(asset.research);
+    cardMetrics.sort((a,b)=>Number(b.key===activeMetric)-Number(a.key===activeMetric));
+    const firstSeen=normalizeResearch(asset.research)?.firstSeen;
+    if(view.sort==='firstSeen'&&firstSeen)cardMetrics.unshift({key:'firstSeen',label:'首次展示',value:firstSeen});
+    for (const metric of cardMetrics.slice(0,3)) {
+      const item = element('span',`card-metric${metric.key===(activeMetric||view.sort)?' active-metric':''}`); item.title=metric.title || metric.label;item.dataset.metric=metric.key;
+      item.append(element('span','metric-label',metric.label),element('strong','',metric.value)); metrics.append(item);
     }
-    if ((asset.tags || []).length > 3) tags.append(element('span', 'tag', `+${asset.tags.length - 3}`));
     const footer = element('div', 'card-footer');
     footer.append(createRating(Number(asset.rating || 0), async (rating, container) => {
       for (const button of container.querySelectorAll('button')) button.disabled = true;
       try { await rpc({ type: 'asset.update', id: asset.id, patch: { rating } }); await reloadState(); const current=$('asset-grid').querySelector(`[data-asset-id="${CSS.escape(asset.id)}"] .rating`); if(current)animateSurface(current,[{transform:'scale(.95)'},{transform:'scale(1)'}],220); }
       catch (error) { toast(errorMessage(error), true); for (const button of container.querySelectorAll('button')) button.disabled = false; }
-    }), element('span', 'card-date', dateLabel(asset.createdAt)));
+    }));
     const rename = element('button', 'rename-asset', '✎'); rename.type = 'button'; rename.title = '重命名'; rename.setAttribute('aria-label', `重命名 ${asset.title || '未命名资料'}`);
     rename.addEventListener('click', () => startRename(asset, title));
     const titleRow = element('div','card-title-row'); titleRow.append(title,rename);
     const kind = element('span','file-kind',asset.kind === 'video' ? '▷' : '▧'); kind.setAttribute('aria-hidden','true'); titleRow.prepend(kind);
-    content.append(titleRow, folder, tags, footer);
-    if (asset.status !== 'downloaded') { const status = element('div', `card-status${asset.status === 'failed' ? ' error' : ''}`, asset.status === 'failed' ? `下载失败：${asset.error || '请查看详情'}` : statusLabel(asset)); status.title = status.textContent; content.append(status); }
-    card.append(preview, content); grid.append(card);
+    content.append(titleRow, folder, metrics, footer);
+    if (['pending','failed'].includes(asset.status)) { const status = element('div', `card-status${asset.status === 'failed' ? ' error' : ''}`, asset.status === 'failed' ? `下载失败：${asset.error || '请查看详情'}` : statusLabel(asset)); status.title = status.textContent; content.append(status); }
+    const cover=element('div','asset-cover');cover.append(preview,createCardActions(asset));
+    card.append(cover, content); grid.append(card);
     entries.set(card, { asset, button: preview });
     if (view.layout !== 'list') { if (previewObserver) previewObserver.observe(card); else schedulePreview(asset, preview, card, version); }
   }
+}
+function actionIcon(kind) {
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  for(const [key,value] of Object.entries({width:'16',height:'16',viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'1.8','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))svg.setAttribute(key,value);
+  const path=document.createElementNS(svg.namespaceURI,'path');
+  path.setAttribute('d',kind==='download'?'M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4':'M9 9h11v11H9zM5 15H4V4h11v1');svg.append(path);return svg;
+}
+function createCardActions(asset) {
+  const actions=element('div','card-actions');
+  for(const [kind,title] of [['copy','复制来源链接'],['download','下载素材']]) {
+    const button=element('button',`card-action card-${kind}`);button.type='button';button.title=title;button.setAttribute('aria-label',title);
+    button.append(actionIcon(kind));
+    button.disabled=kind==='copy'?!safePage(asset.sourcePage):!(asset.blobId||asset.relativePath);
+    if(button.disabled)button.title=kind==='copy'?'未记录来源链接':'暂无可下载的原文件';
+    button.addEventListener('click',event=>{event.stopPropagation();if(kind==='copy')copyAssetSource(asset,button);else downloadAsset(asset,button);});
+    actions.append(button);
+  }
+  return actions;
 }
 function startRename(asset, title) {
   if (title.parentElement.querySelector('input')) return;
@@ -382,6 +477,25 @@ function startRename(asset, title) {
 }
 function renderFolderShelf() {
   const shelf = $('folder-shelf'); shelf.replaceChildren();
+  const platforms=$('platform-tabs');platforms.replaceChildren();platforms.hidden=view.product==='unassigned';
+  if (view.product !== 'unassigned') {
+    shelf.hidden = false;shelf.setAttribute('aria-label','收集月份');
+    document.body.classList.add('has-month-tabs'); document.body.classList.remove('has-subfolders');
+    for(const month of [null,...archive.months(view.product,view.competitor)]){
+      const button=element('button',`month-tab${view.month===month?' current':''}`);button.type='button';button.dataset.month=month||'all';
+      const count=state.assets.filter(a=>archive.matches(a,{product:view.product,competitor:view.competitor,month})).length;
+      button.setAttribute('aria-pressed',String(view.month===month));button.append(element('span','folder-icon'),element('span','',month?`${month.slice(0,4)} · ${Number(month.slice(5))} 月`:'全部月份'),element('span','shelf-count',count));
+      button.addEventListener('click',()=>chooseArchive({month}));shelf.append(button);
+    }
+    const scoped=state.assets.filter(a=>workspaceMatch(a));
+    for(const [value,label] of [['all','全部平台'],['Meta','FB'],['Google','GG']]){
+      const button=element('button',`platform-tab${view.platform===value?' active':''}`);button.type='button';button.dataset.platform=value;button.setAttribute('aria-pressed',String(view.platform===value));button.title=value==='Meta'?'Meta · Facebook / Instagram':value==='Google'?'Google':'全部平台';
+      button.append(element('span','',label),element('span','platform-count',value==='all'?scoped.length:scoped.filter(a=>a.platform===value).length));
+      button.addEventListener('click',()=>selectArchivePlatform(view.competitor,view.month,value));platforms.append(button);
+    }
+    return;
+  }
+  document.body.classList.remove('has-month-tabs');
   const current=folderById(view.folderId);
   const children = state.folders.filter(f => (f.parentId || null) === (view.folderId || null));
   const peers=current&&!children.length;
@@ -400,33 +514,63 @@ function renderFolderShelf() {
     button.addEventListener('click',()=>chooseView('folder',folder.id)); shelf.append(button);
   }
 }
+function selectArchivePlatform(competitor,month,platform){view.platform=platform;$('platform-filter').value=platform;chooseArchive({competitor,month,mode:view.mode});}
 function renderFolderSpines() {
   const rack=$('folder-spines');rack.replaceChildren();
-  let current=folderById(view.folderId);
-  // A platform inside a month keeps the neighbouring month folders at hand.
-  if(current && folderPeriod(current.id)){
-    const seen=new Set();
-    while(current.parentId && folderPeriod(current.parentId) && !seen.has(current.id)){
-      seen.add(current.id);current=folderById(current.parentId);
-    }
+  const months=archive.months(view.product,view.competitor);
+  rack.hidden=view.product==='unassigned'||!months.length;
+  if(rack.hidden){document.documentElement.style.setProperty('--spine-space','18px');return;}
+  const visible=months.slice(0,3);
+  if(view.month&&!visible.includes(view.month)&&months.includes(view.month))visible.splice(2,1,view.month);
+  document.documentElement.style.setProperty('--spine-space',`${visible.length*29+8}px`);
+  rack.classList.toggle('has-more',months.length>3);
+  const all=element('button',`spine-all${view.month===null?' active':''}`,'全部月份');all.type='button';
+  all.setAttribute('aria-pressed',String(view.month===null));all.addEventListener('click',()=>chooseArchive({month:null}));rack.append(all);
+  const stack=element('div','spine-stack');
+  for(const [index,month] of visible.entries()){
+    const assets=state.assets.filter(a=>archive.matches(a,{product:view.product,competitor:view.competitor,month}));
+    const stars=assets.filter(a=>Number(a.rating)===5).length;
+    const button=element('button',`folder-spine${view.month===month?' active':''}`);button.type='button';button.style.setProperty('--stack',index);
+    button.dataset.month=month;button.title=`${month} · ${assets.length} 份素材 · ${stars} 份五星素材`;
+    button.setAttribute('aria-label',`打开 ${month}，${assets.length} 份素材，${stars} 份五星素材`);
+    if(view.month===month)button.setAttribute('aria-current','page');
+    button.append(element('span','spine-number',month.slice(5)),element('span','spine-label',month),element('span','spine-count',`${assets.length} 份`));
+    button.addEventListener('click',()=>chooseArchive({month}));stack.append(button);
   }
-  const siblings=orderedFolders(state.folders.filter(f=>(f.parentId||null)===(current?.parentId||null)));
-  const index=current?siblings.findIndex(f=>f.id===current.id):-1;
-  const nearby=current?[...siblings.slice(index+1),...siblings.slice(0,index).reverse()]:siblings;
-  const visible=nearby.slice(0,3);
-  document.documentElement.style.setProperty('--spine-space',`${visible.length*29+22}px`);
-  for(const [index,folder] of visible.entries()){
-    const button=element('button','folder-spine');button.type='button';button.style.setProperty('--stack',index);
-    button.setAttribute('aria-label',`打开侧叠文件夹 ${folderPath(folder.id)}`);button.title=folderPath(folder.id);
-    button.append(element('span','spine-number',folderPeriod(folder.id)?.slice(5)||folder.name.slice(0,1)),element('span','spine-label',folder.name),element('span','spine-count',`${folderCount(folder.id)} 份`));
-    button.addEventListener('click',()=>chooseView('folder',folder.id));rack.append(button);
+  rack.append(stack);
+  if(months.length>3){
+    const more=element('button','spine-all','更多月份');more.type='button';more.addEventListener('click',()=>{view.layout='overview';view.month=null;view.folderId=null;saveViewPreferences();render();});rack.append(more);
   }
 }
 function renderBreadcrumb(folder, title) {
   const target = $('breadcrumb-name'); target.replaceChildren(); const chain = [],seen=new Set();
+  if (view.product !== 'unassigned') {
+    $('breadcrumb-home').textContent=view.product;
+    for (const text of [view.competitor, view.month, !view.competitor && !view.month ? title : null].filter(Boolean)) target.append(element('span','',text));
+    return;
+  }
+  $('breadcrumb-home').textContent='资料库';
   while(folder && !seen.has(folder.id)){seen.add(folder.id);chain.unshift(folder);folder=folderById(folder.parentId);}
   if (!chain.length) target.append(element('span','',title));
   chain.forEach((item,index)=>{const button=element('button','',item.name);button.type='button';button.addEventListener('click',()=>chooseView('folder',item.id));if(index===chain.length-1)button.setAttribute('aria-current','page');target.append(button);});
+}
+function viewSizePreset(value = 50) {
+  const stops=[0,25,50,62.5,75,100];
+  const number=Number.isFinite(value)?value:50;
+  const index=stops.reduce((best,point,i)=>Math.abs(point-number)<Math.abs(stops[best]-number)?i:best,0);
+  return {value:stops[index],position:index*20,label:['列表','小图','中图','三列','大图','超大图'][index],columns:[0,6,4,3,2,1][index],previous:stops[Math.max(0,index-1)],next:stops[Math.min(stops.length-1,index+1)]};
+}
+function sliderPreset(position) { return viewSizePreset([0,25,50,62.5,75,100][Math.max(0,Math.min(5,Math.round((Number(position)||0)/20)))]); }
+function renderViewSize() {
+  const {value:size,position,columns,label} = viewSizePreset(view.size);
+  view.size=size;
+  $('asset-grid').style.gridTemplateColumns=columns?`repeat(${columns},minmax(0,1fr))`:'';
+  if(!sliderDragging)$('view-size').value=position;
+  $('view-size-label').value=label;
+  $('view-size-label').title=columns?`${label} · 每行 ${columns} 份素材`:'列表';
+  $('view-size').setAttribute('aria-valuetext',columns?`${label}，每行 ${columns} 份素材`:label);
+  $('overview-view').classList.toggle('active',view.layout==='overview');
+  $('overview-view').setAttribute('aria-pressed',String(view.layout==='overview'));
 }
 function renderPeriodControls() {
   const years = [...new Set([...state.assets.map(assetPeriod),...state.folders.map(f=>folderPeriod(f.id))].filter(Boolean).map(p=>p.slice(0,4)))].sort().reverse();
@@ -437,8 +581,10 @@ function renderPeriodControls() {
     $(id).replaceChildren(...Array.from({length:12},(_,i)=>new Option(`${i+1} 月`,i+1)));$(id).value=view[key];
   }
   $('period-source').value=view.periodSource;$('sort').value=view.sort;
-  $('period-current').textContent=`时间：${view.year==='all'?'全部年份':view.year+' 年'} · ${view.startMonth===1&&view.endMonth===12?'全年':view.startMonth+'–'+view.endMonth+' 月'} · ${view.periodSource==='folder'?'文件夹月份':'收藏月份'}`;
-  for(const b of document.querySelectorAll('[data-layout]')){b.classList.toggle('active',b.dataset.layout===view.layout);b.setAttribute('aria-pressed',String(b.dataset.layout===view.layout));}
+  const active=view.year!=='all'||view.startMonth!==1||view.endMonth!==12;
+  $('period-current').textContent='时间';
+  $('period-panel').classList.toggle('active',active);
+  renderViewSize();
   const unknown=filteredAssets(true).filter(a=>!assetPeriod(a)).length;
   $('period-summary').textContent=unknown?`${unknown} 份未标月份` : '';
   $('period-summary').title='未标月份的资料在全部时间中显示';
@@ -446,6 +592,26 @@ function renderPeriodControls() {
 function renderOverview() {
   const container=$('month-overview');container.replaceChildren();container.hidden=view.layout!=='overview';
   if(view.layout!=='overview')return;
+  if (view.product !== 'unassigned') {
+    const months=archive.months(view.product,view.competitor).filter(m=>(view.year==='all'||m.startsWith(view.year+'-'))&&Number(m.slice(5))>=view.startMonth&&Number(m.slice(5))<=view.endMonth);
+    const scoped=filteredAssets(true);
+    for (const year of [...new Set(months.map(m=>m.slice(0,4)))]) {
+      const section=element('section','year-section'),heading=element('div','year-heading');heading.append(element('h2','',year));section.append(heading);
+      const grid=element('div','months-grid archive-months');
+      for (const month of months.filter(m=>m.startsWith(year))) {
+        const assets=scoped.filter(a=>archive.entries.get(a.folderId)?.month===month);
+        const button=element('button','month-card populated archive-month-card');button.type='button';
+        button.setAttribute('aria-label',`查看 ${month}，${assets.length} 份素材`);
+        const top=element('div','month-card-top');top.append(element('strong','',month.slice(5)),element('span','','月'));
+        const data=element('div','month-archive-data');data.append(element('strong','',assets.length),element('span','','份素材'));
+        const bottom=element('div','month-card-bottom');bottom.append(element('span','',`${assets.filter(a=>a.kind==='image').length} 图片 · ${assets.filter(a=>a.kind==='video').length} 视频`),element('span','',`★ ${assets.filter(a=>a.rating===5).length}`));
+        button.append(top,data,bottom);button.addEventListener('click',()=>chooseArchive({month}));grid.append(button);
+      }
+      section.append(grid);container.append(section);
+    }
+    if(!months.length)container.append(element('p','overview-empty','暂无收集月份'));
+    return;
+  }
   const scoped=filteredAssets(true), scopeIds=view.folderId?folderDescendants(view.folderId):null;
   const years=[...new Set([...scoped.map(assetPeriod),...state.folders.filter(f=>!scopeIds||scopeIds.has(f.id)).map(f=>folderPeriod(f.id))].filter(Boolean).map(p=>p.slice(0,4)))].sort().reverse();
   const shown=view.year==='all'?years:[String(view.year)];
@@ -462,7 +628,7 @@ function renderOverview() {
       if(!assets.length)lines.append(element('span','month-empty','暂无资料'));
       const bottom=element('div','month-card-bottom');bottom.append(element('span','',`${assets.length} 份资料`),element('span','',`4–5 星：${assets.filter(a=>a.rating>=4).length} 份`));
       button.append(top,lines,bottom);button.addEventListener('click',()=>{
-        view.layout='grid';saveViewPreferences();
+        view.size=view.size||50;view.layout='grid';saveViewPreferences();
         const folders=state.folders.filter(f=>(!scopeIds||scopeIds.has(f.id))&&folderPeriod(f.id)===key&&folderPeriod(f.parentId)!==key);
         if(view.periodSource==='folder'&&folders.length===1)chooseView('folder',folders[0].id);
         else{view.year=year;view.startMonth=month;view.endMonth=month;render();}
@@ -471,25 +637,26 @@ function renderOverview() {
     section.append(months);container.append(section);
   }
   const unknown=scoped.filter(a=>!assetPeriod(a));
-  if(unknown.length){const line=element('button','unfiled-month',`${unknown.length} 份资料未标月份 · 查看全部资料`);line.addEventListener('click',()=>{view.year='all';view.startMonth=1;view.endMonth=12;view.layout='list';render();});container.append(line);}
+  if(unknown.length){const line=element('button','unfiled-month',`${unknown.length} 份资料未标月份 · 查看全部资料`);line.addEventListener('click',()=>{view.year='all';view.startMonth=1;view.endMonth=12;view.size=0;view.layout='list';saveViewPreferences();render();});container.append(line);}
   if(!shown.length&&!unknown.length)container.append(element('p','overview-empty','暂无月份记录。可建立「2026-10」文件夹，或切换到收藏月份查看。'));
 }
 function render() {
-  $('all-count').textContent = state.assets.length;
-  $('starred-count').textContent = state.assets.filter(asset => Number(asset.rating) > 0).length;
-  for (const button of $('main-nav').querySelectorAll('[data-view]')) button.classList.toggle('active', button.dataset.view === view.mode);
+  const productAssets = state.assets.filter(a=>archive.matches(a,{product:view.product}));
+  $('all-count').textContent = productAssets.length;
+  $('starred-count').textContent = productAssets.filter(asset => Number(asset.rating) === 5).length;
+  for (const button of $('main-nav').querySelectorAll('[data-view]')) button.classList.toggle('active', !view.competitor && button.dataset.view === view.mode);
   const folder = folderById(view.folderId);
-  const title = folder ? folder.name : { all: '全部资料', starred: '已评分', recent: '最近收藏' }[view.mode] || '全部资料';
+  const title = view.competitor || (folder ? folder.name : { all: '全部素材', starred: '五星精选', recent: '最近收藏' }[view.mode] || '全部素材');
   $('view-title').textContent = title;
   renderBreadcrumb(folder,title);
   $('view-description').textContent = '';
   $('folder-actions').open=false;
   for (const id of ['descendants-label', 'folder-rename', 'folder-delete', 'folder-actions']) $(id).hidden = !folder;
   $('folder-materialize').hidden=!folder||!globalThis.chrome?.runtime?.getManifest;
+  $('new-folder').textContent=view.product==='unassigned'?'＋ 新建文件夹':'＋ 新建月份';
   renderFolders();
   renderFolderShelf(); renderFolderSpines(); renderPeriodControls();
   const assets = filteredAssets();
-  $('export-research').hidden = !assets.some(asset => asset.research?.provider === 'BigSpy');
   $('result-count').textContent = assets.length;
   renderCards(assets);
   renderOverview();
@@ -497,8 +664,9 @@ function render() {
   $('empty-state').hidden = assets.length > 0 || view.layout==='overview';
   $('asset-grid').hidden = assets.length === 0 || view.layout==='overview';
   const filtered = view.search || view.kind !== 'all' || view.platform !== 'all' || view.rating > 0 || view.year !== 'all' || view.startMonth!==1 || view.endMonth!==12;
-  $('empty-title').textContent = filtered ? '没有找到匹配的资料' : view.mode === 'starred' ? '还没有评过分的资料' : folder ? '文件夹为空' : view.mode === 'recent' ? '最近 7 天还没有新收藏' : '暂无资料';
-  $('empty-description').textContent = filtered ? '试试其他关键词，或点击筛选栏右侧的重置按钮。' : view.mode === 'starred' ? '设置星级后在此显示。' : '点击图片或视频上的 pikko. 按钮，选择文件夹即可收藏。也可以导入已有的图片和视频原文件。';
+  $('empty-title').textContent = filtered ? '没有找到匹配的素材' : view.mode === 'starred' ? '暂无五星素材' : view.month ? '这个月还没有素材' : view.mode === 'recent' ? '最近 7 天还没有新收藏' : '还没有收集素材';
+  $('empty-description').textContent = filtered ? '试试其他关键词，或重置筛选。' : view.mode === 'starred' ? '评为五星的素材会出现在这里。' : '添加竞品，按月份收集图片和视频。';
+  $('empty-import').textContent='＋ 导入素材';
   $('empty-import').hidden = !!filtered || view.mode === 'starred';
 }
 
@@ -530,7 +698,8 @@ async function initializeDirectory() {
   renderDirectoryStatus();
   render();
 }
-$('directory-choose').addEventListener('click', async () => {
+async function chooseMediaDirectory(restore = false) {
+  if (migrationBusy || importBusy) { toast('请等待当前操作完成。', true); return; }
   // The picker is invoked synchronously from this user gesture, before other awaits.
   let handle;
   try { handle = await window.showDirectoryPicker({ id: 'advault-originals', mode: 'read', startIn: 'downloads' }); }
@@ -540,6 +709,65 @@ $('directory-choose').addEventListener('click', async () => {
   try { await saveDirectoryHandle(handle); toast(`已连接 ${handle.name}`); }
   catch (error) { toast(`当前可读取，但无法记住此目录：${errorMessage(error)}`, true); }
   renderDirectoryStatus(); render();
+  if (restore || !state.assets.length) await restoreFromDirectory();
+}
+$('directory-choose').addEventListener('click', () => chooseMediaDirectory());
+$('migration-restore').addEventListener('click', () => chooseMediaDirectory(true));
+
+function migrationStatus(text, error = false) {
+  $('migration-status').hidden = false;
+  $('migration-status').textContent = text;
+  $('migration-status').classList.toggle('error-panel', error);
+}
+function setMigrationBusy(value) {
+  migrationBusy = value;
+  for (const key of ['migration-export','migration-restore','directory-choose','import-button','empty-import']) $(key).disabled = value;
+}
+async function restoreIndex(file) {
+  if (migrationBusy || importBusy) return;
+  setMigrationBusy(true);
+  try {
+    await reloadState();
+    if (state.assets.length) throw Error('当前素材库已有记录，恢复已停止以避免覆盖。请使用空素材库，不要清空原库来重试。');
+    const index = await readIndexFile(file);
+    if (!index.assets.length) throw Error('这个索引没有素材记录，请在有素材的旧电脑重新导出。');
+    const failed = index.assets.filter(a => a.status === 'failed').length;
+    if (!await askConfirm('恢复素材库', `将恢复 ${index.folders.length} 个分类、${index.assets.length} 条记录，包括星级、备注与广告资料。${failed ? `其中 ${failed} 条是旧电脑的失败记录，没有原文件。` : ''}\n恢复前会检查图片和视频，当前空分类结构会换为旧电脑的分类。`, '检查并恢复')) return;
+    const verified = await verifyOriginals(index, directoryHandle, (n,total) => migrationStatus(`正在检查原文件 ${n} / ${total}…`));
+    const result = await rpc({type:'library.restore', index});
+    closeDetail(); view.search = ''; view.kind = 'all'; view.platform = 'all'; view.rating = 0; view.year = 'all'; $('search').value = ''; $('type-filter').value = 'all'; $('platform-filter').value = 'all'; $('rating-filter').value = '0';
+    chooseView('all'); await reloadState();
+    migrationStatus(`恢复完成：${result.count} 条记录，${verified} 个原文件已找到并核对类型、大小。${failed ? `另有 ${failed} 条旧失败记录。` : ''}`);
+  } catch (error) { migrationStatus(errorMessage(error), true); }
+  finally { setMigrationBusy(false); }
+}
+async function restoreFromDirectory() {
+  try {
+    if (state.assets.length) { migrationStatus('原文件文件夹已关联。当前库已有记录，不会被迁移清单覆盖。'); return; }
+    const file = await (await directoryHandle.getFileHandle(INDEX_NAME)).getFile();
+    await restoreIndex(file);
+  } catch (error) {
+    if (error.name !== 'NotFoundError') { migrationStatus(errorMessage(error), true); return; }
+    migrationStatus('这个文件夹没有 pikko-index.json。请在旧电脑点击“准备迁移”，再复制完整 AdVault 文件夹。若已有旧版导出的索引 JSON，可选择该文件恢复。', true);
+    if (await askConfirm('缺少素材清单', '关联原文件不会自动生成清单。旧电脑先“准备迁移”，清单才能随 AdVault 一起搬过来。若已有“导出素材索引”生成的 JSON，点击下方选择它。', '选择已有索引 JSON')) $('restore-index-input').click();
+  }
+}
+$('restore-index-input').addEventListener('change', async event => {
+  const file = event.target.files[0]; event.target.value = '';
+  if (file) await restoreIndex(file);
+});
+$('migration-export').addEventListener('click', async () => {
+  if (migrationBusy || importBusy) return;
+  let handle;
+  try { handle = await window.showDirectoryPicker({id:'pikko-migration', mode:'readwrite', startIn:directoryHandle || 'downloads'}); }
+  catch (error) { if (error.name !== 'AbortError') migrationStatus(errorMessage(error), true); return; }
+  setMigrationBusy(true);
+  try {
+    const snapshot = await rpc({type:'state'});
+    const result = await prepareMigration(snapshot, handle, (n,total) => migrationStatus(`正在准备迁移：检查原文件 ${n} / ${total}…`));
+    migrationStatus(`已准备 ${result.index.assets.length} 条素材记录。${result.browserCopies ? `另已导出 ${result.browserCopies} 个浏览器内副本到 pikko-portable，请一并复制。` : ''}请把整个“${handle.name}”文件夹复制到新电脑，再点“恢复素材库”选择它。不要只复制 pikko 插件文件夹。`);
+  } catch (error) { migrationStatus(errorMessage(error), true); }
+  finally { setMigrationBusy(false); }
 });
 $('directory-authorize').addEventListener('click', async () => {
   try {
@@ -554,12 +782,13 @@ $('directory-forget').addEventListener('click', async () => {
   catch (error) { toast(errorMessage(error), true); }
 });
 
-function fillFolderSelect(select, selected) {
+function fillFolderSelect(select, selected, scopeProduct = null) {
   select.replaceChildren();
   const seen = new Set();
   function add(folder, level) {
     if (seen.has(folder.id)) return;
     seen.add(folder.id);
+    if(scopeProduct && archive.entries.get(folder.id)?.product !== scopeProduct)return;
     const option = element('option', '', folderPath(folder.id));
     option.value = folder.id; select.append(option);
     for (const child of state.folders.filter(item => item.parentId === folder.id)) add(child, level + 1);
@@ -569,50 +798,66 @@ function fillFolderSelect(select, selected) {
   if (!folderById(selected)) { const option = element('option', '', '请选择文件夹'); option.value = ''; select.prepend(option); }
   select.value = selected || '';
 }
+function titleForEditor(asset) {
+  const title=asset.title||'未命名素材',suffix=' · '+asset.research?.adId;
+  return asset.research?.provider==='BigSpy'&&title.endsWith(suffix)?title.slice(0,-suffix.length):title;
+}
+function noteForEditor(asset) {
+  const note=asset.notes||'';
+  if(asset.research?.provider!=='BigSpy')return note;
+  const generated=/^BigSpy \d+ 天；(?:本期长投放精选|本期新素材)；\d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2}。$/.test(note.trim()) || /^BigSpy \d+ 天；通过官方下载保存视频。$/.test(note.trim());
+  return generated?'':note;
+}
+function markDetailDirty() { detailDirty=true; $('detail-save-row').hidden=false; }
 function renderDetailRating() {
-  const rating = createRating(detailRating, value => { detailRating = value; detailDirty = true; renderDetailRating(); }, 'detail-rating');
+  const rating = createRating(detailRating, value => { detailRating = value; markDetailDirty(); renderDetailRating(); }, 'detail-rating');
   $('detail-rating').replaceChildren(...rating.childNodes);
   $('detail-rating').setAttribute('aria-label', `评分 ${detailRating} 星`);
 }
 async function openDetail(id) {
   const asset = state.assets.find(item => item.id === id);
   if (!asset) return;
+  if (detailSaving || confirmResolver) return;
   if (detailAssetId && detailDirty) { if (!await askConfirm('放弃未保存的修改？', '当前修改尚未保存。继续将放弃这些修改。', '放弃修改')) return; }
+  const expanded = $('asset-dialog').classList.contains('preview-expanded');
+  if (!$('asset-dialog').open) detailNavigation = filteredAssets().map(item=>item.id);
   clearDetailMedia();
   detailAssetId = id; detailObservedStatus = asset.status + ':' + (asset.sourceNote?.status || ''); detailDirty = false; detailRating = Number(asset.rating || 0);
-  $('detail-title').value = asset.title || '未命名素材';
-  $('detail-notes').value = asset.notes || '';
-  $('detail-tags').value = (asset.tags || []).join(', ');
+  $('detail-form').scrollTop = 0;
+  $('detail-save-row').hidden=true;
+  detailInitialTitle=titleForEditor(asset);
+  $('detail-title').value=detailInitialTitle;
+  detailInitialNotes=noteForEditor(asset);
+  $('detail-notes').value=detailInitialNotes;
   fillFolderSelect($('detail-folder'), asset.folderId);
   renderDetailRating();
   const research = normalizeResearch(asset.research);
-  $('detail-research').hidden = !research; $('detail-research').open = false;
-  $('detail-research-summary').textContent = `BigSpy${research?.runningDays !== undefined ? ` · ${research.runningDays} 天` : ''}`;
-  $('detail-research-text').value = researchText(research, safePage(asset.sourcePage));
+  $('detail-research').hidden = !research;
+  $('detail-context').textContent=[asset.platform,research?.region,research?.language!=='Other'?research?.language:''].filter(Boolean).join(' · ');
+  $('detail-metrics').replaceChildren();
+  for(const metric of researchMetrics(research)) {
+    const item=element('div','research-metric'); item.title=metric.title||metric.label;
+    const label={runningDays:'投放天数',impressions:'展示量（估算）',score:'创意分数',popularity:'热度'}[metric.key];
+    item.append(element('span','',label),element('strong','',metric.value)); $('detail-metrics').append(item);
+  }
+  $('detail-run-dates').textContent=research?.firstSeen||research?.lastSeen ? '首次展示 '+(research.firstSeen||'未记录')+'  —  最后展示 '+(research.lastSeen||'未记录') : '';
+  $('detail-research-secondary').textContent=[research?.weekScore ? '本周创意分 '+research.weekScore : '',research?.topPercent ? '排名 '+research.topPercent : ''].filter(Boolean).join(' · ');
+  $('detail-metrics').title=research?.observedAt?'BigSpy 数据采集于 '+dateLabel(research.observedAt,true):'BigSpy 记录数据';
   $('detail-status').textContent = statusLabel(asset);
-  $('detail-platform').textContent = asset.platform || '其他';
-  $('detail-date').textContent = dateLabel(asset.createdAt, true);
-  $('detail-filename').textContent = asset.relativePath || asset.filename || asset.title || '未记录文件名';
-  $('detail-filename').title = $('detail-filename').textContent;
+  $('detail-status').hidden = !['pending','failed'].includes(asset.status);
   $('detail-error').hidden = !asset.error;
   $('detail-error').textContent = asset.error ? `下载错误：${asset.error}` : '';
-  $('detail-reveal').hidden = asset.downloadId === undefined || asset.downloadId === null || !['downloaded','imported'].includes(asset.status);
   $('detail-save-file').hidden = true;
   $('detail-source').hidden = true; $('detail-source').removeAttribute('href');
   const source = safePage(asset.sourcePage);
-  $('detail-source-url').value = source;
-  $('detail-source-url').placeholder = '没有记录来源链接';
-  $('detail-copy-source').hidden = !source;
-  $('detail-source-note').hidden = !source || asset.status !== 'downloaded' || !asset.relativePath;
-  $('detail-source-note').disabled = asset.sourceNote?.status === 'pending';
-  $('detail-source-help').textContent = source && !asset.sourceLinkVersion ? '旧记录的来源链接可能不完整。' : '';
-  $('detail-source-note-status').textContent = asset.sourceNote?.status === 'downloaded' ? '来源说明已保存' : asset.sourceNote?.status === 'pending' ? '正在保存来源说明…' : asset.sourceNote?.error || '';
-  $('detail-source-note-status').title = asset.sourceNote?.relativePath || '';
   if (source) { $('detail-source').href = source; $('detail-source').hidden = false; }
+  $('detail-copy-source').hidden=!source;
 
   $('detail-media-message').textContent = '';
   $('detail-media').replaceChildren(placeholder(asset, previewMessage(asset)));
   if (!$('asset-dialog').open) $('asset-dialog').showModal();
+  if(expanded) detailViewer.expand(true);
+  updateDetailNavigation();
   const version = ++detailVersion;
   if (asset.status === 'pending' || asset.status === 'failed') {
     $('detail-media-message').textContent = asset.status === 'failed' ? (asset.error || '原文件下载失败，未将网页缩略图当作原文件。请回到来源页面重新采集。') : '原文件仍在下载，下载完成后将自动更新。';
@@ -643,6 +888,27 @@ function clearDetailMedia() {
   if (detailURL) URL.revokeObjectURL(detailURL);
   detailURL = null; detailBlob = null;
 }
+function updateDetailNavigation() {
+  const ids=detailNavigation.filter(id=>state.assets.some(asset=>asset.id===id));
+  detailNavigation=ids;
+  const index=ids.indexOf(detailAssetId);
+  $('detail-prev').disabled=index<=0 || detailSaving;
+  $('detail-next').disabled=index<0 || index>=ids.length-1 || detailSaving;
+  $('detail-position').value=index<0?'':(index+1)+' / '+ids.length;
+}
+async function navigateDetail(step) {
+  if(detailSaving || confirmResolver) return;
+  const index=detailNavigation.indexOf(detailAssetId),id=detailNavigation[index+step];
+  if(index<0 || !id) return;
+  await openDetail(id);
+}
+$('detail-prev').addEventListener('click',()=>navigateDetail(-1));
+$('detail-next').addEventListener('click',()=>navigateDetail(1));
+document.addEventListener('keydown',event=>{
+  if(event.defaultPrevented || !$('asset-dialog').open || $('confirm-dialog').open || event.altKey || event.ctrlKey || event.metaKey) return;
+  if(event.target.closest?.('input,textarea,select,video,[contenteditable="true"]')) return;
+  if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();navigateDetail(event.key==='ArrowLeft'?-1:1);}
+});
 function closeDetail() { clearDetailMedia(); detailAssetId = null; detailDirty = false; $('asset-dialog').close(); }
 async function requestCloseDetail() {
   if (detailSaving) return;
@@ -652,8 +918,8 @@ async function requestCloseDetail() {
 $('detail-close').addEventListener('click', requestCloseDetail);
 $('asset-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!detailViewer.collapse()) requestCloseDetail(); });
 $('asset-dialog').addEventListener('click', event => { if (event.target === $('asset-dialog')) requestCloseDetail(); });
-$('detail-form').addEventListener('input', () => { detailDirty = true; });
-$('detail-form').addEventListener('change', () => { detailDirty = true; });
+$('detail-form').addEventListener('input', markDetailDirty);
+$('detail-form').addEventListener('change', markDetailDirty);
 $('detail-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (detailSaving || !detailAssetId) return;
@@ -662,46 +928,16 @@ $('detail-form').addEventListener('submit', async event => {
   if (!title) { $('detail-title').focus(); return; }
   if (!folderById(folderId)) { $('detail-error').textContent = '请选择一个有效文件夹。'; $('detail-error').hidden = false; return; }
   const notes = $('detail-notes').value.trim();
-  const tags = [...new Set($('detail-tags').value.split(/[,，\n]/).map(tag => tag.trim()).filter(Boolean))];
-  if (title.length > 250 || notes.length > 4000 || tags.length > 30 || tags.some(tag => tag.length > 40)) {
-    $('detail-error').textContent = '名称最多 250 字，备注最多 4000 字；最多 30 个标签，每个最多 40 字。请缩短后再保存，当前输入未被修改。';
-    $('detail-error').hidden = false; return;
+  if (title.length > 250 || notes.length > 4000) {
+    $('detail-error').textContent='名称最多250字，备注最多4000字。'; $('detail-error').hidden=false;return;
   }
-  const patch = { title, notes, tags, rating: detailRating, folderId };
+  const patch = { rating: detailRating, folderId };
+  if(title!==detailInitialTitle.trim())patch.title=title;
+  if(notes!==detailInitialNotes.trim())patch.notes=notes;
   detailSaving = true; $('detail-submit').disabled = true;
   try { await rpc({ type: 'asset.update', id: detailAssetId, patch }); detailDirty = false; closeDetail(); await reloadState(); toast('已保存'); }
   catch (error) { $('detail-error').textContent = errorMessage(error); $('detail-error').hidden = false; }
   finally { detailSaving = false; $('detail-submit').disabled = false; }
-});
-$('detail-copy-source').addEventListener('click', async () => {
-  const value = $('detail-source-url').value;if (!value) return;
-  try { await navigator.clipboard.writeText(value); toast('来源链接已复制。'); }
-  catch { $('detail-source-url').focus(); $('detail-source-url').select(); toast('请按 Ctrl+C 复制已选中的链接。'); }
-});
-$('detail-copy-research').addEventListener('click', async () => {
-  const input = $('detail-research-text');
-  try { await navigator.clipboard.writeText(input.value); toast('已复制广告数据'); }
-  catch { input.focus(); input.select(); toast('请按 Ctrl+C 复制已选中的数据'); }
-});
-function exportResearch(assets) {
-  const rows = assets.filter(asset => normalizeResearch(asset.research));
-  if (!rows.length) { toast('当前资料没有 BigSpy 数据'); return; }
-  downloadBlob(new Blob([researchCSV(rows,folderPath)], {type:'text/csv;charset=utf-8'}), `pikko-bigspy-${new Date().toISOString().slice(0,10)}.csv`);
-  toast(`已导出 ${rows.length} 条广告数据`);
-}
-$('detail-export-research').addEventListener('click', () => exportResearch(state.assets.filter(asset => asset.id === detailAssetId)));
-$('export-research').addEventListener('click', () => exportResearch(filteredAssets()));
-$('detail-source-note').addEventListener('click', async () => {
-  const id = detailAssetId;if (!id) return;
-  $('detail-source-note').disabled = true;
-  try { await rpc({ type: 'asset.source-note', id }); toast('已开始保存来源说明。'); await reloadState(); }
-  catch (error) { toast(errorMessage(error), true); }
-  finally { $('detail-source-note').disabled = false; }
-});
-$('detail-reveal').addEventListener('click', async () => {
-  if (!detailAssetId) return;
-  try { await rpc({ type: 'asset.reveal', id: detailAssetId }); }
-  catch (error) { toast(errorMessage(error), true); }
 });
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -709,12 +945,27 @@ function downloadBlob(blob, filename) {
   document.body.append(anchor); anchor.click(); anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
-$('detail-save-file').addEventListener('click', () => {
-  const asset = state.assets.find(item => item.id === detailAssetId);
-  if (!asset || !detailBlob) return;
-  const filename = (asset.filename || asset.relativePath?.split(/[\\/]/).at(-1) || detailBlob.name || asset.title || 'original').split(/[\\/]/).at(-1);
-  downloadBlob(detailBlob, filename);
-});
+async function downloadAsset(asset, button, original = null) {
+  if(!asset||button.disabled)return;
+  button.disabled=true;button.setAttribute('aria-busy','true');
+  try {
+    const blob=original||await readAssetOriginal(asset,directoryHandle);
+    const filename=(asset.filename||asset.relativePath?.split(/[\\/]/).at(-1)||blob.name||asset.title||'original').split(/[\\/]/).at(-1);
+    downloadBlob(blob,filename);toast('已开始下载');
+  } catch(error){toast(errorMessage(error),true);}
+  finally{button.disabled=false;button.removeAttribute('aria-busy');}
+}
+async function copyAssetSource(asset, button) {
+  const source=safePage(asset?.sourcePage);
+  if(!source){toast('这条素材没有来源链接',true);return;}
+  if(button.disabled)return;
+  button.disabled=true;
+  try{await navigator.clipboard.writeText(source);toast('来源链接已复制');}
+  catch{toast('复制失败，请重试',true);}
+  finally{button.disabled=false;}
+}
+$('detail-save-file').addEventListener('click',()=>downloadAsset(state.assets.find(a=>a.id===detailAssetId),$('detail-save-file'),detailBlob));
+$('detail-copy-source').addEventListener('click',()=>copyAssetSource(state.assets.find(a=>a.id===detailAssetId),$('detail-copy-source')));
 function askConfirm(title, description, action = '确认删除') {
   if (confirmResolver) return Promise.resolve(false);
   $('confirm-title').textContent = title; $('confirm-description').textContent = description;
@@ -736,9 +987,27 @@ function openFolderDialog(mode, folder = null) {
   $('folder-name').value = mode === 'rename' ? folder.name : '';
   $('folder-parent-label').textContent = mode === 'child' ? `上级文件夹：${folderPath(folder.id)}` : mode === 'rename' ? '重命名只改变素材分类，不移动或重命名硬盘原文件。' : '新建顶层文件夹。';
   $('folder-submit').textContent = mode === 'rename' ? '保存名称' : '创建文件夹';
+  document.querySelector('label[for="folder-name"]').textContent='文件夹名称';
   $('folder-error').hidden = true; $('folder-dialog').showModal(); $('folder-name').focus();
 }
-$('add-root-folder').addEventListener('click', () => openFolderDialog('root'));
+function openArchiveFolderDialog(mode) {
+  if(view.product==='unassigned'){openFolderDialog('root');return;}
+  folderMode={mode,product:view.product,competitor:view.competitor,parentId:null};
+  const month=mode==='month';
+  $('folder-dialog-title').textContent=month?'新建月份':'添加竞品';
+  $('folder-name').value=month?`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}`:'';
+  $('folder-name').placeholder=month?'YYYY-MM':'竞品名称';
+  document.querySelector('label[for="folder-name"]').textContent=month?'收集月份':'竞品名称';
+  $('folder-parent-label').textContent=[view.product,month?view.competitor:null].filter(Boolean).join(' / ');
+  $('folder-submit').textContent=month?'创建月份':'添加竞品';
+  $('folder-error').hidden=true;$('folder-dialog').showModal();$('folder-name').focus();
+}
+$('add-root-folder').addEventListener('click', () => openArchiveFolderDialog('competitor'));
+$('product-switch').addEventListener('change',event=>{
+  view.search='';view.platform='all';view.kind='all';view.rating=0;
+  $('search').value='';$('platform-filter').value='all';$('type-filter').value='all';$('rating-filter').value='0';
+  chooseArchive({product:event.target.value,competitor:null,month:null});
+});
 $('folder-materialize').addEventListener('click',async()=>{
   const id=view.folderId;if(!id)return;const button=$('folder-materialize');button.disabled=true;
   try{await rpc({type:'folder.materialize',id});await reloadState();toast('本地文件夹已建立。');}catch(error){toast(errorMessage(error),true);}finally{button.disabled=false;}
@@ -749,9 +1018,30 @@ $('folder-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!folderMode || $('folder-submit').disabled) return;
   const name = $('folder-name').value.trim(); if (!name) { $('folder-name').focus(); return; }
   const operation = folderMode;
+  if(operation.mode==='month'&&!/^20\d{2}-(0[1-9]|1[0-2])$/.test(name)){$('folder-error').textContent='月份格式为 YYYY-MM，例如 2026-11';$('folder-error').hidden=false;return;}
   $('folder-submit').disabled = true;
   try {
     const beforeIds = new Set(state.folders.map(folder => folder.id));
+    if(['month','competitor'].includes(operation.mode)) {
+      if(operation.mode==='month'&&archive.months(operation.product,operation.competitor).includes(name)){
+        $('folder-dialog').close();chooseArchive({product:operation.product,competitor:operation.competitor,month:name});toast('已打开这个月份');return;
+      }
+      if(operation.mode==='competitor'&&archive.competitors(operation.product).some(c=>c.name.toLocaleLowerCase()===name.toLocaleLowerCase())){
+        const existing=archive.competitors(operation.product).find(c=>c.name.toLocaleLowerCase()===name.toLocaleLowerCase());
+        $('folder-dialog').close();chooseArchive({product:operation.product,competitor:existing.name,month:null});toast('已打开这个竞品档案');return;
+      }
+      let parent=state.folders.find(f=>!f.parentId&&f.name===operation.product);
+      if(!parent)parent=(await rpc({type:'folder.create',name:operation.product,parentId:null})).folder;
+      if(!parent?.id)throw Error('产品文件夹创建失败，请重试');
+      if(operation.mode==='month'&&operation.competitor){
+        parent=state.folders.find(f=>f.parentId===parent.id&&f.name===operation.competitor)||(await rpc({type:'folder.create',name:operation.competitor,parentId:parent.id})).folder;
+        if(!parent?.id)throw Error('竞品文件夹创建失败，请重试');
+      }
+      await rpc({type:'folder.create',name,parentId:parent.id});
+      await reloadState();$('folder-dialog').close();
+      chooseArchive({product:operation.product,competitor:operation.mode==='competitor'?name:operation.competitor,month:operation.mode==='month'?name:null});
+      toast(operation.mode==='month'?'月份文件夹已创建':'竞品档案已创建');return;
+    }
     if (operation.mode === 'rename') await rpc({ type: 'folder.rename', id: operation.id, name });
     else await rpc({ type: 'folder.create', name, parentId: operation.parentId });
     if (operation.parentId) expandedFolders.add(operation.parentId);
@@ -759,7 +1049,7 @@ $('folder-form').addEventListener('submit', async event => {
     await reloadState();
     if (operation.mode !== 'rename' && folderMode === operation) { const newFolder = state.folders.find(folder => !beforeIds.has(folder.id) && folder.name === name && (folder.parentId || null) === (operation.parentId || null)); if (newFolder) chooseView('folder', newFolder.id); }
     toast(operation.mode === 'rename' ? '文件夹名称已更新，硬盘目录未改动。' : '本地文件夹已创建。');
-  } catch (error) { $('folder-error').textContent = errorMessage(error); $('folder-error').hidden = false; }
+  } catch (error) { await reloadState(); $('folder-error').textContent = errorMessage(error); $('folder-error').hidden = false; }
   finally { $('folder-submit').disabled = false; }
 });
 $('folder-delete').addEventListener('click', async () => {
@@ -771,12 +1061,25 @@ $('folder-delete').addEventListener('click', async () => {
   catch (error) { toast(errorMessage(error), true); }
 });
 
+function importPlatform(folderId) {
+  const seen=new Set();let folder=folderById(folderId);
+  while(folder&&!seen.has(folder.id)){
+    seen.add(folder.id);const name=String(folder.name).normalize('NFKC').trim();
+    if(/^(FB|Meta|Facebook|Instagram)$/i.test(name))return 'Meta';
+    if(/^(GG|Google|AdMob)$/i.test(name))return 'Google';
+    folder=folderById(folder.parentId);
+  }
+  return '其他';
+}
 function startImport() {
   if (importBusy) return;
+  if(view.product&&view.product!=='unassigned'&&!state.folders.some(f=>archive.entries.get(f.id)?.product===view.product)){
+    openArchiveFolderDialog('competitor');return;
+  }
   if (!state.folders.length) { toast('请先创建一个文件夹，再导入原文件。'); openFolderDialog('root'); return; }
   importFolderId = folderById(view.folderId)?.id || null;
   if (!importFolderId) {
-    fillFolderSelect($('import-folder'), null);
+    fillFolderSelect($('import-folder'), null, view.product);
     $('import-dialog').showModal(); $('import-folder').focus();
     return;
   }
@@ -809,7 +1112,7 @@ $('import-input').addEventListener('change', async event => {
       await saveOriginal(blobId, file); bytesSaved = true;
       // Original bytes must commit before the metadata record becomes visible.
       localURL=URL.createObjectURL(file);
-      const saved=await rpc({ type: 'asset.import', asset: {localURL, title: file.name, filename: file.name, kind, mime: file.type, size: file.size, blobId, folderId, rating: 0, tags: [] } });
+      const saved=await rpc({ type: 'asset.import', asset: {localURL, title: file.name, filename: file.name, kind, mime: file.type, size: file.size, blobId, folderId, platform: importPlatform(folderId), rating: 0, tags: [] } });
       if(saved.asset?.relativePath&&!saved.asset.blobId)await rollbackOriginal(blobId).catch(()=>{});
       success++;
     } catch (error) {
@@ -835,7 +1138,7 @@ $('clear-library').addEventListener('click', async () => {
   catch (error) { toast(errorMessage(error), true); }
 });
 $('export').addEventListener('click', () => {
-  const metadata = { application: 'pikko.', version: 2, exportedAt: new Date().toISOString(), description: '素材索引备份，不包含原文件字节、目录授权或本地库副本。此版本不支持导入索引自动恢复。', folders: state.folders, assets: state.assets };
+  const metadata = { application: 'pikko.', version: 2, exportedAt: new Date().toISOString(), description: '素材索引备份，不包含原文件字节、目录授权或浏览器内副本。换电脑请优先使用“准备迁移”；此JSON可在“恢复素材库”中选择。', folders: state.folders, assets: state.assets };
   downloadBlob(new Blob([JSON.stringify(metadata, null, 2)], { type: 'application/json' }), `pikko-index-${new Date().toISOString().slice(0, 10)}.json`);
   toast('已导出素材索引。备份不包含原文件，也不包含本地库副本。');
 });
@@ -846,14 +1149,41 @@ $('search').addEventListener('input', event => { view.search = event.target.valu
 for (const [id, field] of [['type-filter', 'kind'], ['platform-filter', 'platform'], ['rating-filter', 'rating'], ['sort', 'sort']]) $(id).addEventListener('change', event => { view[field] = field === 'rating' ? Number(event.target.value) : event.target.value; render(); });
 $('include-descendants').addEventListener('change', event => { view.descendants = event.target.checked; render(); });
 $('reset-filters').addEventListener('click', () => { view.search = ''; view.kind = 'all'; view.platform = 'all'; view.rating = 0; $('search').value = ''; $('type-filter').value = 'all'; $('platform-filter').value = 'all'; $('rating-filter').value = '0'; view.year='all';view.startMonth=1;view.endMonth=12;render(); });
-for(const button of document.querySelectorAll('[data-layout]'))button.addEventListener('click',()=>{view.layout=button.dataset.layout;saveViewPreferences();render();animateSurface(view.layout==='overview'?$('month-overview'):$('asset-grid'),[{opacity:.4,transform:'translateY(6px)'},{opacity:1,transform:'none'}]);});
+$('view-size').addEventListener('pointerdown',()=>{sliderDragging=true;});
+$('view-size').addEventListener('input',event=>{
+  const previous=view.layout; view.size=sliderPreset(event.target.value).value;view.layout=view.size===0?'list':'grid';
+  renderViewSize();
+  if(previous!==view.layout)render();
+});
+function commitViewSize(){sliderDragging=false;view.size=sliderPreset($('view-size').value).value;view.layout=view.size===0?'list':'grid';renderViewSize();saveViewPreferences();}
+$('view-size').addEventListener('change',commitViewSize);
+$('view-size').addEventListener('pointercancel',commitViewSize);
+$('view-size').addEventListener('blur',()=>{if(sliderDragging)commitViewSize();});
+$('view-size').addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))return;
+  event.preventDefault();
+  const preset=sliderPreset(event.target.value);
+  event.target.value=viewSizePreset(['ArrowRight','ArrowUp','PageUp'].includes(event.key)?preset.next:preset.previous).position;
+  event.target.dispatchEvent(new Event('input',{bubbles:true}));
+  event.target.dispatchEvent(new Event('change',{bubbles:true}));
+});
+$('overview-view').addEventListener('click',()=>{
+  view.layout=view.layout==='overview'?(view.size===0?'list':'grid'):'overview';
+  if(view.layout==='overview'){view.month=null;view.folderId=null;}
+  saveViewPreferences();render();
+});
 $('breadcrumb-home').addEventListener('click',()=>chooseView('all'));
-$('new-folder').addEventListener('click',()=>{const f=folderById(view.folderId);openFolderDialog(f?'child':'root',f);});
+$('new-folder').addEventListener('click',()=>{
+  if(view.product!=='unassigned'){openArchiveFolderDialog('month');return;}
+  const f=folderById(view.folderId);openFolderDialog(f?'child':'root',f);
+});
 $('directory-toggle').addEventListener('click',()=>{$('directory-panel').hidden=!$('directory-panel').hidden;$('directory-toggle').setAttribute('aria-expanded',String(!$('directory-panel').hidden));});
 for(const [id,key] of [['period-year','year'],['period-start','startMonth'],['period-end','endMonth'],['period-source','periodSource']])$(id).addEventListener('change',event=>{
   view[key]=id==='period-start'||id==='period-end'?Number(event.target.value):event.target.value;
   if(view.startMonth>view.endMonth){if(key==='startMonth')view.endMonth=view.startMonth;else view.startMonth=view.endMonth;}render();
 });
+document.addEventListener('click',event=>{if(!$('period-panel').contains(event.target))$('period-panel').open=false;});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&$('period-panel').open&&!document.querySelector('dialog[open]')){$('period-panel').open=false;$('period-panel').querySelector('summary').focus();}});
 $('period-all').addEventListener('click',()=>{view.year='all';view.startMonth=1;view.endMonth=12;render();});
 $('sort').addEventListener('change',saveViewPreferences);
 document.addEventListener('keydown', event => { if (event.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) && !document.querySelector('dialog[open]')) { event.preventDefault(); $('search').focus(); } });

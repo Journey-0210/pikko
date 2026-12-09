@@ -91,15 +91,16 @@ export function setupMediaViewer(stage, toolbar, dialog) {
   stage.addEventListener('click', event => { if (suppressClick) { event.preventDefault(); event.stopPropagation(); suppressClick = false; } }, true);
   stage.addEventListener('keydown', event => {
     if (event.target !== stage || !media) return;
-    if (['+', '=', '-', '0', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) event.preventDefault();
+    if (['+', '=', '-', '0'].includes(event.key) || (view.scale > 1 && event.key.startsWith('Arrow'))) event.preventDefault();
     if (event.key === '+' || event.key === '=') zoom(view.scale * 1.25);
     if (event.key === '-') zoom(view.scale / 1.25);
     if (event.key === '0') reset();
     const movement = { ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40] }[event.key];
-    if (movement) { view = constrainView({ ...view, x: view.x + movement[0], y: view.y + movement[1] }, fitted, viewport()); render(); }
+    if (movement && view.scale > 1) { view = constrainView({ ...view, x: view.x + movement[0], y: view.y + movement[1] }, fitted, viewport()); render(); }
   });
   new ResizeObserver(render).observe(stage);
   return {
+    expand,
     setMedia(node) {
       media = node; media.draggable = false; reset();
       media.addEventListener(media.tagName === 'VIDEO' ? 'loadedmetadata' : 'load', () => { if (media === node) render(); }, { once: true });

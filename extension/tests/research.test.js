@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeResearch, researchText, researchCSV } from '../research.js';
+import { normalizeResearch, researchText, researchCSV, researchMetrics, isSystemTag } from '../research.js';
 import { sourceNote, safePage } from '../core.js';
 import {inspectDownloadedOriginal} from '../vault-db.js';
+
+test('ad metrics preserve source estimates, omit missing values, and separate system tags from user labels',()=>{
+  const input={provider:'BigSpy',adId:'123',runningDays:0,impressions:'1.2M',score:'28K',popularity:'53'};
+  assert.deepEqual(researchMetrics(input).map(m=>m.value),['0 天','1.2M','28K','53']);
+  assert.deepEqual(researchMetrics({provider:'BigSpy',adId:'123'}),[]);
+  assert.deepEqual(researchMetrics({provider:'Other',adId:'123',runningDays:80}),[]);
+  assert.equal(isSystemTag('pk:some-private-family'),true);
+  assert.equal(isSystemTag('BigSpy验证'),true);
+  assert.equal(isSystemTag('长投放5星'),true);
+  assert.equal(isSystemTag('产品卖点'),false);
+});
 
 test('official downloads are checked by bytes when BigSpy labels PNG as plain text or JPEG',async()=>{
   const png=new Blob([new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])],{type:'text/plain'});

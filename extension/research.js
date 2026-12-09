@@ -19,6 +19,34 @@ export function researchSource(data, page) {
   return url.origin + url.pathname;
 }
 
+// Keep source estimates as supplied: a BigSpy score is not a conversion metric.
+export function researchMetrics(input) {
+  const data=normalizeResearch(input);
+  if(!data)return [];
+  return [
+    {key:'runningDays',label:'投放',value:data.runningDays===undefined?undefined:`${data.runningDays} 天`,title:'BigSpy 记录的累计投放天数'},
+    {key:'impressions',label:'展示',value:data.impressions,title:'BigSpy 展示量估算'},
+    {key:'score',label:'创意分',value:data.score,title:'BigSpy 创意分数'},
+    {key:'popularity',label:'热度',value:data.popularity,title:'BigSpy 热度'}
+  ].filter(metric=>metric.value!==undefined);
+}
+
+// Compare displayed estimates numerically without changing the stored source text.
+export function researchSortValue(input, key) {
+  const value=normalizeResearch(input)?.[key];
+  if(key==='runningDays')return value ?? -1;
+  if(key==='firstSeen')return value ? Date.parse(value) : -1;
+  if(typeof value!=='string')return -1;
+  const match=value.normalize('NFKC').replace(/\s/g,'').match(/^((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)([KMB万亿])?\+?$/i);
+  if(!match)return -1;
+  const number=Number(match[1].replaceAll(',',''))*({K:1e3,M:1e6,B:1e9,'万':1e4,'亿':1e8}[match[2]?.toUpperCase()]||1);
+  return Number.isFinite(number)?number:-1;
+}
+
+export function isSystemTag(tag) {
+  return /^pk:/i.test(String(tag)) || ['BigSpy验证','长投放5星'].includes(tag);
+}
+
 export function researchText(input, source = '') {
   const data = normalizeResearch(input); if (!data) return '';
   return ['BigSpy', ...researchFields.filter(([key]) => data[key] !== undefined).map(([key, label]) => `${label}：${data[key]}`), ...(source ? [`来源：${source}`] : [])].join('\n');

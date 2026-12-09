@@ -44,6 +44,12 @@ export function saveDirectoryHandle(handle) {
 export function loadDirectoryHandle() {
   return transaction('preferences', 'readonly', store => store.get('media-directory'));
 }
+
+// IndexedDB belongs to the extension origin. Connection credentials stay out of vault exports.
+export function teamConnection(value) {
+  if(value===undefined)return transaction('preferences','readonly',store=>store.get('team-connection'));
+  return transaction('preferences','readwrite',store=>value?store.put(value,'team-connection'):store.delete('team-connection'));
+}
 export function forgetDirectoryHandle() {
   return transaction('preferences', 'readwrite', store => store.delete('media-directory'));
 }
