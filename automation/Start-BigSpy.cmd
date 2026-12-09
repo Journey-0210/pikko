@@ -6,7 +6,7 @@ if exist "%~dp0run.lock" (
 echo Starting BigSpy collection. Keep ego lite open.
 echo Results are saved in pikko and automation\runs.
 echo Live progress: automation\last-result.txt. A full run can take tens of minutes.
-echo Search and downloads use zero model tokens. When enabled, outlines use Luna and the final spot-check uses Astra at most once.
+echo Search and downloads use zero model tokens. When enabled, outlines use Luna and the final spot-check uses GPT-6.2 Sol (low reasoning) at most once.
 node "%~dp0launch.mjs"
 set "PIKKO_EXIT=%ERRORLEVEL%"
 if not "%PIKKO_EXIT%"=="0" (
